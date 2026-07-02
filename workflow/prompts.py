@@ -56,12 +56,12 @@ OCR 读到第 {q} 题应包含的文字（供核对，可能有个别识别误�
 # ---------------------------------------------------------------------------
 # Final answer — feed cropped question images + user question back to model.
 # ---------------------------------------------------------------------------
-ANSWER = """下面这些图片是从一张试卷上裁剪出来的客观题（每张图对应一道题，题号见下）。
-裁剪题号顺序：{q_labels}
+ANSWER = """The images below are objective questions cropped from a test paper (each image is one question; see the labels for the question numbers).
+Crop order / question labels: {q_labels}
 
-请根据这些裁剪出来的题目图片，回答用户的问题。要求：
-- 只依据图片里真实可见的内容作答，读不到就说读不到，不要编造。
-- 如果是选择题，请给出你判断的正确答案（字母 + 选项内容）并简要说明理由。
-- 用中文回答，条理清晰，按题号分点。
+Using these cropped question images, answer the user's question. Requirements:
+- Answer only from what is actually visible in the images; if something cannot be read, say so — do not fabricate content.
+- For multiple-choice questions, give the answer you judge to be correct (the letter + the option content) and briefly explain the reasoning.
+- Answer in English, clearly and well-organized, broken down point by point by question number.
 
-用户的问题：「{question}」"""
+The user's question: "{question}"""

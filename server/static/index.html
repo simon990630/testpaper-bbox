@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>试卷智能裁剪问答 · glm-5v-turbo</title>
+<title>Testpaper Smart Crop Q&amp;A · glm-5v-turbo</title>
 <style>
   :root {
     --bg: #0f1220;
@@ -170,17 +170,17 @@
 </head>
 <body>
 <header>
-  <h1>试卷智能裁剪问答</h1>
+  <h1>Testpaper Smart Crop Q&amp;A</h1>
   <span class="badge">glm-5v-turbo</span>
   <div class="spacer"></div>
-  <span class="hint">上传试卷 → 提问 → 先裁剪目标题目再作答</span>
+  <span class="hint">Upload a paper → ask → objective questions cropped first, then answered</span>
 </header>
 
 <div class="layout">
   <aside class="side">
     <div class="drop" id="drop">
       <div class="big">📄</div>
-      <p><b>点击或拖入试卷图片</b><br />支持 PNG / JPG</p>
+      <p><b>Click or drop a test paper image</b><br />PNG / JPG supported</p>
       <input type="file" id="file" accept="image/png,image/jpeg" hidden />
     </div>
     <div id="sourceWrap" class="source-wrap" style="display:none">
@@ -188,25 +188,25 @@
       <div class="source-meta" id="sourceMeta"></div>
     </div>
     <div class="samples">
-      示例数据位于 <code>testpaper_data/</code>，例如 <code>SPM Ekonomi MCQ (1)_p001.png</code>。
+      Sample data lives in <code>testpaper_data/</code>, e.g. <code>SPM Ekonomi MCQ (1)_p001.png</code>.
     </div>
   </aside>
 
   <main class="chat">
     <div class="messages" id="messages">
       <div class="empty" id="empty">
-        <h2>先上传一张试卷</h2>
-        <p>然后像这样提问，引擎会先把相关题目裁剪出来，再根据裁剪图作答。</p>
+        <h2>Upload a test paper first</h2>
+        <p>Then ask like this — the engine crops the relevant questions first, then answers from the crops.</p>
         <div class="chips">
-          <span class="chip">分析第 1、4、9 题</span>
-          <span class="chip">第 3 题的答案是什么？</span>
-          <span class="chip">整张卷子有哪些题？逐题给答案</span>
+          <span class="chip">Analyze questions 1, 4, 9</span>
+          <span class="chip">What's the answer to question 3?</span>
+          <span class="chip">List every question on the paper and answer each</span>
         </div>
       </div>
     </div>
     <div class="composer">
-      <textarea id="input" placeholder="上传图片后，输入你的问题…（Enter 发送，Shift+Enter 换行）"></textarea>
-      <button id="send" disabled>发送</button>
+      <textarea id="input" placeholder="After uploading, type your question… (Enter to send, Shift+Enter for newline)"></textarea>
+      <button id="send" disabled>Send</button>
     </div>
   </main>
 </div>
@@ -214,8 +214,8 @@
 <div class="lightbox" id="lightbox">
   <img id="lbImg" alt="preview" />
   <div class="lb-bar">
-    <a class="iconbtn" id="lbDownload" download>下载</a>
-    <button class="iconbtn" id="lbClose">关闭</button>
+    <a class="iconbtn" id="lbDownload" download>Download</a>
+    <button class="iconbtn" id="lbClose">Close</button>
   </div>
 </div>
 <div class="toast" id="toast"></div>
@@ -242,7 +242,7 @@ fileInput.addEventListener("change", () => { if (fileInput.files[0]) uploadFile(
 async function uploadFile(file) {
   const fd = new FormData();
   fd.append("image", file);
-  drop.querySelector("p").innerHTML = "<span class='spinner'></span> 上传中…";
+  drop.querySelector("p").innerHTML = "<span class='spinner'></span> Uploading…";
   try {
     const r = await fetch("/api/upload", { method: "POST", body: fd });
     if (!r.ok) throw new Error((await r.json()).detail || r.statusText);
@@ -250,12 +250,12 @@ async function uploadFile(file) {
     sessionId = d.session_id;
     $("#sourceImg").src = d.image_url + "?t=" + Date.now();
     $("#sourceWrap").style.display = "block";
-    $("#sourceMeta").textContent = `尺寸 ${d.size.width}×${d.size.height}px · 会话 ${sessionId}`;
-    drop.querySelector("p").innerHTML = "<b>点击或拖入试卷图片</b><br />可更换其它图片";
+    $("#sourceMeta").textContent = `Size ${d.size.width}×${d.size.height}px · Session ${sessionId}`;
+    drop.querySelector("p").innerHTML = "<b>Click or drop a test paper image</b><br />Replace with another image";
     sendBtn.disabled = false;
   } catch (e) {
-    drop.querySelector("p").innerHTML = "<b>点击或拖入试卷图片</b><br />支持 PNG / JPG";
-    toast("上传失败：" + e.message);
+    drop.querySelector("p").innerHTML = "<b>Click or drop a test paper image</b><br />PNG / JPG supported";
+    toast("Upload failed: " + e.message);
   }
 }
 
@@ -275,7 +275,7 @@ function addUserMsg(text) {
   $("#empty")?.remove();
   const el = document.createElement("div");
   el.className = "msg user";
-  el.innerHTML = `<div class="role">你</div><div class="bubble"></div>`;
+  el.innerHTML = `<div class="role">You</div><div class="bubble"></div>`;
   el.querySelector(".bubble").textContent = text;
   messages.appendChild(el);
   messages.scrollTop = messages.scrollHeight;
@@ -284,8 +284,8 @@ function addUserMsg(text) {
 function addBotMsg() {
   const el = document.createElement("div");
   el.className = "msg bot";
-  el.innerHTML = `<div class="role">glm-5v-turbo 引擎</div>`
-    + `<div class="progress"><span class="spinner"></span> <span class="pmsg">正在解析问题…</span></div>`
+  el.innerHTML = `<div class="role">glm-5v-turbo engine</div>`
+    + `<div class="progress"><span class="spinner"></span> <span class="pmsg">Parsing question…</span></div>`
     + `<div class="bubble" style="display:none"></div>`
     + `<div class="crops"></div>`;
   messages.appendChild(el);
@@ -301,7 +301,7 @@ function autoscroll() {
 async function ask() {
   const q = input.value.trim();
   if (!q) return;
-  if (!sessionId) { toast("请先上传试卷图片"); return; }
+  if (!sessionId) { toast("Please upload a test paper image first"); return; }
   addUserMsg(q);
   input.value = "";
   sendBtn.disabled = true;
@@ -343,7 +343,7 @@ async function ask() {
     progress.remove();
     const bubble = bot.querySelector(".bubble");
     bubble.style.display = "block";
-    bubble.textContent = "出错了：" + e.message;
+    bubble.textContent = "Error: " + e.message;
   } finally {
     sendBtn.disabled = false;
     autoscroll();
@@ -370,7 +370,7 @@ function handleEvent(evt, bot, pmsg, collected) {
       bubble.style.display = "block";
       bubble.textContent = (evt.answer && evt.answer.trim())
         ? evt.answer
-        : "（模型没有返回文字答案，请查看上方裁剪结果与日志）";
+        : "(The model returned no text answer — see the crops and log above.)";
       break;
     }
     case "done":
@@ -381,7 +381,7 @@ function handleEvent(evt, bot, pmsg, collected) {
       bot.querySelector(".progress")?.remove();
       const b = bot.querySelector(".bubble");
       b.style.display = "block";
-      b.textContent = "出错了：" + evt.msg;
+      b.textContent = "Error: " + evt.msg;
       break;
     }
   }
@@ -394,8 +394,8 @@ function renderCrops(bot, crops) {
     const group = document.createElement("div");
     group.className = "qgroup";
     const tagCls = g.type === "cross-column" ? "cross" : "single";
-    const tagTxt = g.type === "cross-column" ? "跨栏" : "单栏";
-    let head = `<div class="qhead"><b>第 ${g.q} 题</b><span class="tag ${tagCls}">${tagTxt}</span>`;
+    const tagTxt = g.type === "cross-column" ? "Cross-column" : "Single-column";
+    let head = `<div class="qhead"><b>Question ${g.q}</b><span class="tag ${tagCls}">${tagTxt}</span>`;
     if (g.reason) head += `<span class="tag">${g.reason}</span>`;
     if (g.error) head += `<span class="err">⚠ ${g.error}</span>`;
     head += `</div>`;
@@ -410,8 +410,8 @@ function renderCrops(bot, crops) {
           <div class="cfoot">
             <span class="lbl">${roleTxt}${im.size[0]}×${im.size[1]}</span>
             <span class="acts">
-              <a class="iconbtn" href="${im.url}" download="${im.filename}">下载</a>
-              <button class="iconbtn" onclick="openLB('${im.url}','${im.filename}')">预览</button>
+              <a class="iconbtn" href="${im.url}" download="${im.filename}">Download</a>
+              <button class="iconbtn" onclick="openLB('${im.url}','${im.filename}')">Preview</button>
             </span>
           </div>
         </div>`;
@@ -428,13 +428,13 @@ function renderMeta(bot, d) {
   const meta = document.createElement("div");
   meta.className = "meta";
   const lines = [];
-  if (d.targets?.length) lines.push("目标题号：" + d.targets.join(", "));
-  (d.notes || []).forEach(n => lines.push("注意：" + n));
+  if (d.targets?.length) lines.push("Target questions: " + d.targets.join(", "));
+  (d.notes || []).forEach(n => lines.push("Note: " + n));
   (d.log || []).forEach(l => lines.push(l));
-  if (d.thinking) lines.push("——模型思考——\n" + d.thinking);
+  if (d.thinking) lines.push("—— Model thinking ——\n" + d.thinking);
   if (lines.length) {
     const id = "m" + Math.random().toString(36).slice(2, 8);
-    meta.innerHTML = `<div class="meta-toggle" onclick="document.getElementById('${id}').classList.toggle('show')">▸ 查看执行过程 / 日志</div>
+    meta.innerHTML = `<div class="meta-toggle" onclick="document.getElementById('${id}').classList.toggle('show')">▸ View execution trace / log</div>
       <div class="meta-box" id="${id}">${lines.map(l => `<div class="line">${escapeHtml(l)}</div>`).join("")}</div>`;
     cropsEl.appendChild(meta);
   }

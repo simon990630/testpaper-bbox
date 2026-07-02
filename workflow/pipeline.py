@@ -286,7 +286,7 @@ def _group_question(cols, ci, pi, H) -> _Question:
         if cand:
             opt_block = cand[-1]
             return _Question(q, [[anchor], [opt_block]],
-                             reason="跨栏：题干在本栏底部，选项换到下一栏顶部")
+                             reason="Cross-column: stem at bottom of this column, options wrapped to top of next column")
 
     return _Question(q, [span])
 
@@ -448,14 +448,14 @@ def _final_boxes_px(ques: _Question, W, H) -> list[list[float]]:
 def enumerate_questions(image_path: str, *, log: Callable[[str], None] | None = None) -> list[int]:
     """List objective-question numbers via OCR anchors (no model call)."""
     _log = log or (lambda _m: None)
-    _log("正在调用 GLM-OCR 读取版面布局 …")
+    _log("Calling GLM-OCR to read the layout…")
     ocr_result = call_layout_parsing(image_path)
     page = ocr_result["data_info"]["pages"][0]
     W, H = int(page["width"]), int(page["height"])
     elems = [Elem(e, W, H) for e in ocr_result["layout_details"][0]]
     nums = sorted({n for n in (_anchor_num(e.content) for e in elems)
                    if n is not None and 1 <= n <= 60})
-    _log(f"OCR 枚举到题号：{nums}")
+    _log(f"OCR enumerated question numbers: {nums}")
     return nums
 
 
@@ -469,17 +469,17 @@ def resolve_targets(
     _log = log or (lambda _m: None)
     kind, nums = parse_intent(question)
     if kind == "list" and nums:
-        _log(f"意图解析（规则）：题号 {nums}")
+        _log(f"Intent (rules): questions {nums}")
         return nums
     if kind == ALL:
-        _log("意图解析（规则）：整张卷子 → 枚举所有客观题")
+        _log("Intent (rules): whole paper → enumerate all objective questions")
         return enumerate_questions(image_path, log=_log)
 
     # unknown -> ask the model to map the free-form question to targets.
-    _log("意图解析（模型）：判断问题涉及哪些题号 …")
+    _log("Intent (model): determining which questions are involved…")
     res = call_glm([image_path], prompts.INTENT.format(question=question), thinking=False)
     if not res.get("success"):
-        _log(f"意图解析模型调用失败，回退到枚举全卷：{res.get('error')}")
+        _log(f"Intent model call failed, falling back to full enumeration: {res.get('error')}")
         return enumerate_questions(image_path, log=_log)
     try:
         obj = extract_json(res["content"])
@@ -489,9 +489,9 @@ def resolve_targets(
     if isinstance(target, list) and target:
         cleaned = [int(x) for x in target if str(x).strip().lstrip("-").isdigit()]
         if cleaned:
-            _log(f"意图解析（模型）：题号 {cleaned}")
+            _log(f"Intent (model): questions {cleaned}")
             return cleaned
-    _log("意图解析（模型）：判定为整张卷子 → 枚举")
+    _log("Intent (model): judged as whole paper → enumerate")
     return enumerate_questions(image_path, log=_log)
 
 
@@ -512,16 +512,16 @@ def _resolve_targets_with_ocr(
     _log = log or (lambda _m: None)
     kind, nums = parse_intent(question)
     if kind == "list" and nums:
-        _log(f"意图解析（规则）：题号 {nums}")
+        _log(f"Intent (rules): questions {nums}")
         return nums
     if kind == ALL:
-        _log("意图解析（规则）：整张卷子 → 用 OCR 锚点枚举")
+        _log("Intent (rules): whole paper → enumerate via OCR anchors")
         return _available_from_ocr(ocr_result, log=_log)
 
-    _log("意图解析（模型）：判断问题涉及哪些题号 …")
+    _log("Intent (model): determining which questions are involved…")
     res = call_glm([image_path], prompts.INTENT.format(question=question), thinking=False)
     if not res.get("success"):
-        _log(f"意图解析模型调用失败，回退到 OCR 锚点枚举：{res.get('error')}")
+        _log(f"Intent model call failed, falling back to OCR-anchor enumeration: {res.get('error')}")
         return _available_from_ocr(ocr_result, log=_log)
     try:
         obj = extract_json(res["content"])
@@ -531,9 +531,9 @@ def _resolve_targets_with_ocr(
     if isinstance(target, list) and target:
         cleaned = [int(x) for x in target if str(x).strip().lstrip("-").isdigit()]
         if cleaned:
-            _log(f"意图解析（模型）：题号 {cleaned}")
+            _log(f"Intent (model): questions {cleaned}")
             return cleaned
-    _log("意图解析（模型）：判定为整张卷子 → OCR 锚点枚举")
+    _log("Intent (model): judged as whole paper → OCR-anchor enumeration")
     return _available_from_ocr(ocr_result, log=_log)
 
 
@@ -544,7 +544,7 @@ def _available_from_ocr(ocr_result: dict, *, log: Callable[[str], None] | None =
     elems = [Elem(e, W, H) for e in ocr_result["layout_details"][0]]
     nums = sorted({n for n in (_anchor_num(e.content) for e in elems)
                    if n is not None and 1 <= n <= 60})
-    _log(f"OCR 锚点枚举到题号：{nums}")
+    _log(f"OCR anchors enumerated question numbers: {nums}")
     return nums
 
 
@@ -567,11 +567,11 @@ def run_bbox_pipeline(
     # --- Step 1: OCR (image-only, no prompt) ---------------------------------
     if not Path(image_path).exists():
         raise RuntimeError(f"image not found: {image_path}")
-    _log("Step1 GLM-OCR layout_parsing：读取版面布局 …")
+    _log("Step 1 GLM-OCR layout_parsing: reading the layout…")
     try:
         ocr_result = call_layout_parsing(image_path)
     except Exception as e:
-        raise RuntimeError(f"OCR layout_parsing 调用失败：{e}")
+        raise RuntimeError(f"OCR layout_parsing call failed: {e}")
 
     # Resolve targets now, reusing the OCR result for the ALL branch.
     if targets is None:
@@ -579,16 +579,16 @@ def run_bbox_pipeline(
 
     result = PipelineResult(image_path=image_path, targets=targets)
     if not targets:
-        result.notes.append("未解析到任何目标题号。")
+        result.notes.append("No target questions resolved.")
         return result
 
     W, H, all_elems, margins, available, questions = _build_questions(ocr_result, targets)
-    _log(f"Step1 完成：版面 {W}x{H}，分栏边界 {[round(m) for m in margins]}，"
-         f"OCR 锚点 {available}，目标 {targets}")
+    _log(f"Step 1 done: page {W}x{H}, column margins {[round(m) for m in margins]}, "
+         f"OCR anchors {available}, targets {targets}")
 
     missing = [q for q in targets if q not in available]
     if missing:
-        result.notes.append(f"未在版面中找到题号：{missing}")
+        result.notes.append(f"Question numbers not found in layout: {missing}")
 
     # --- Steps 2 + 3: verify each candidate with glm-5v-turbo, then refine ---
     def _do(ques: _Question) -> None:
@@ -607,7 +607,7 @@ def run_bbox_pipeline(
         if not ques.groups:
             out_questions.append(QuestionResult(
                 q=ques.q, type="single",
-                error="题号未在版面中找到"))
+                error="Question number not found in layout"))
             continue
         boxes_px = _final_boxes_px(ques, W, H)
         boxes_norm = [_to_norm(b, W, H) for b in boxes_px]
@@ -621,13 +621,13 @@ def run_bbox_pipeline(
                 "available": available,
                 "column_margins": [round(m) for m in margins],
             },
-            error=None if boxes_norm else "未能生成有效框",
+            error=None if boxes_norm else "Failed to produce a valid box",
         ))
         if boxes_norm:
             ok += 1
 
     result.questions = out_questions
-    _log(f"Step2/3 完成：{ok}/{len(out_questions)} 题成功框出")
+    _log(f"Step 2/3 done: {ok}/{len(out_questions)} question(s) boxed successfully")
     return result
 
 
@@ -646,8 +646,8 @@ def answer_with_crops(
     """Feed the cropped question images + user question back to glm-5v-turbo."""
     _log = log or (lambda _m: None)
     if not crop_paths:
-        return {"success": False, "error": "没有可用的裁剪图片，无法回答。"}
+        return {"success": False, "error": "No crop images available; cannot answer."}
     prompt = prompts.ANSWER.format(q_labels="、".join(q_labels), question=question)
-    _log(f"回答阶段：把 {len(crop_paths)} 张裁剪图交给模型作答 …")
+    _log(f"Answer stage: feeding {len(crop_paths)} crop image(s) to the model…")
     res = call_glm(crop_paths, prompt, thinking=True, timeout=240)
     return res

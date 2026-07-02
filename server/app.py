@@ -69,7 +69,7 @@ def index() -> FileResponse:
 async def upload(image: UploadFile) -> JSONResponse:
     ext = Path(image.filename or "").suffix.lower()
     if ext not in _ALLOWED_EXT:
-        raise HTTPException(400, f"仅支持 {sorted(_ALLOWED_EXT)}，收到 {ext or '未知'}")
+        raise HTTPException(400, f"Only {sorted(_ALLOWED_EXT)} supported, got {ext or 'unknown'}")
 
     session_id = uuid.uuid4().hex[:12]
     # glm-5v-turbo only accepts jpg/jpeg/png; normalize everything to PNG.
@@ -81,7 +81,7 @@ async def upload(image: UploadFile) -> JSONResponse:
         img = Image.open(raw_path).convert("RGB")
     except Exception as e:
         raw_path.unlink(missing_ok=True)
-        raise HTTPException(400, f"无法读取图片：{e}")
+        raise HTTPException(400, f"Cannot read image: {e}")
 
     png_path = UPLOAD_DIR / f"{session_id}.png"
     img.save(png_path)
@@ -114,10 +114,10 @@ async def ask_stream(session_id: str = Form(...), question: str = Form(...)) -> 
     """
     sess = _SESSIONS.get(session_id)
     if not sess:
-        raise HTTPException(404, "会话不存在，请先上传图片。")
+        raise HTTPException(404, "Session not found. Please upload an image first.")
     q = (question or "").strip()
     if not q:
-        raise HTTPException(400, "问题不能为空。")
+        raise HTTPException(400, "Question cannot be empty.")
 
     events: "queue.Queue[dict | None]" = queue.Queue()
 
@@ -128,7 +128,7 @@ async def ask_stream(session_id: str = Form(...), question: str = Form(...)) -> 
         try:
             _run_ask(session_id, q, emit)
         except Exception as e:  # pragma: no cover - defensive
-            emit({"type": "error", "msg": f"服务器内部错误：{e}"})
+            emit({"type": "error", "msg": f"Internal server error: {e}"})
         finally:
             events.put(None)  # sentinel: stream finished
 
@@ -152,7 +152,7 @@ def _run_ask(session_id: str, question: str, emit) -> None:
     """Core engine: crop first, then answer. Emits progress events via `emit`."""
     sess = _SESSIONS.get(session_id)
     if not sess:
-        emit({"type": "error", "msg": "会话不存在，请先上传图片。"})
+        emit({"type": "error", "msg": "Session not found. Please upload an image first."})
         return
     image_path = sess["image_path"]
 
@@ -163,7 +163,7 @@ def _run_ask(session_id: str, question: str, emit) -> None:
     try:
         pipeline = run_bbox_pipeline(image_path, question, log=_log)
     except Exception as e:
-        emit({"type": "error", "msg": f"裁剪流程失败：{e}"})
+        emit({"type": "error", "msg": f"Cropping pipeline failed: {e}"})
         return
 
     emit({"type": "meta", "targets": pipeline.targets, "notes": pipeline.notes})
@@ -185,7 +185,7 @@ def _run_ask(session_id: str, question: str, emit) -> None:
         try:
             saved = crop_boxes(image_path, qr.boxes, str(session_crop_dir), prefix)
         except Exception as e:
-            crops_payload.append({"q": qr.q, "type": qr.type, "error": f"裁剪失败：{e}", "images": []})
+            crops_payload.append({"q": qr.q, "type": qr.type, "error": f"Cropping failed: {e}", "images": []})
             continue
 
         images = []
@@ -203,7 +203,7 @@ def _run_ask(session_id: str, question: str, emit) -> None:
                     "role": role,
                 }
             )
-            q_labels.append(f"第{qr.q}题" + (f"（{role}）" if role else ""))
+            q_labels.append(f"Q{qr.q}" + (f" ({role})" if role else ""))
         crops_payload.append(
             {"q": qr.q, "type": qr.type, "reason": qr.reason, "error": None, "images": images}
         )
@@ -213,16 +213,16 @@ def _run_ask(session_id: str, question: str, emit) -> None:
 
     # 3) answer using the crops.
     if crop_paths_for_answer:
-        _log(f"正在根据 {len(crop_paths_for_answer)} 张裁剪图作答（可能需要 30–90 秒）…")
+        _log(f"Answering from {len(crop_paths_for_answer)} crop image(s) (may take 30–90 seconds)…")
         ans = answer_with_crops(crop_paths_for_answer, question, q_labels, log=_log)
         if ans.get("success"):
             emit({"type": "answer", "answer": ans.get("content", ""), "thinking": ans.get("thinking")})
         else:
             emit({"type": "answer", "answer": "", "thinking": None})
-            _log(f"回答失败：{ans.get('error')}")
+            _log(f"Answering failed: {ans.get('error')}")
     else:
         emit({"type": "answer", "answer": "", "thinking": None})
-        _log("没有成功裁剪出任何题目，无法作答。")
+        _log("No questions were cropped successfully; cannot answer.")
 
     emit({"type": "done"})
 
@@ -258,10 +258,10 @@ def _run_ask_collect(session_id: str, question: str) -> dict:
 
     sess = _SESSIONS.get(session_id)
     if not sess:
-        raise HTTPException(404, "会话不存在，请先上传图片。")
+        raise HTTPException(404, "Session not found. Please upload an image first.")
     q = (question or "").strip()
     if not q:
-        raise HTTPException(400, "问题不能为空。")
+        raise HTTPException(400, "Question cannot be empty.")
 
     _run_ask(session_id, q, emit)
     if error_holder:
@@ -272,7 +272,7 @@ def _run_ask_collect(session_id: str, question: str) -> dict:
 def _part_role(qr, part_idx: int, total: int) -> str:
     """Human label for a crop part (mainly for cross-column stem/options)."""
     if qr.type == "cross-column" and total == 2:
-        return "题干" if part_idx == 0 else "选项"
+        return "Stem" if part_idx == 0 else "Options"
     return ""
 
 
