@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>试卷智能裁剪问答 · glm-5v-turbo</title>
+<style>
+  :root {
+    --bg: #0f1220;
+    --panel: #191d31;
+    --panel-2: #21263f;
+    --border: #2c3350;
+    --text: #e7e9f3;
+    --muted: #9aa0bd;
+    --accent: #6d8bff;
+    --accent-2: #33d69f;
+    --danger: #ff6b6b;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: radial-gradient(1200px 600px at 20% -10%, #1b2140 0%, var(--bg) 55%);
+    color: var(--text);
+    height: 100vh;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    flex: 0 0 auto;
+    padding: 14px 24px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    background: rgba(15,18,32,.7);
+    backdrop-filter: blur(8px);
+  }
+  header h1 { font-size: 17px; margin: 0; font-weight: 650; }
+  header .badge {
+    font-size: 12px; color: var(--accent-2);
+    border: 1px solid var(--border); padding: 3px 9px; border-radius: 999px;
+    background: var(--panel);
+  }
+  header .spacer { flex: 1; }
+  header .hint { font-size: 12px; color: var(--muted); }
+
+  .layout {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 380px 1fr;
+  }
+
+  /* ---- left: upload + source image ---- */
+  .side {
+    border-right: 1px solid var(--border);
+    padding: 18px;
+    overflow-y: auto;
+    min-height: 0;
+    display: flex; flex-direction: column; gap: 16px;
+  }
+  .drop {
+    border: 1.5px dashed var(--border);
+    border-radius: var(--radius);
+    padding: 26px 16px;
+    text-align: center;
+    cursor: pointer;
+    transition: .15s;
+    background: var(--panel);
+  }
+  .drop:hover, .drop.drag { border-color: var(--accent); background: var(--panel-2); }
+  .drop .big { font-size: 34px; }
+  .drop p { margin: 8px 0 0; color: var(--muted); font-size: 13px; }
+  .source-wrap { position: relative; }
+  .source-wrap img { width: 100%; border-radius: var(--radius); border: 1px solid var(--border); display: block; }
+  .source-meta { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .samples { font-size: 12px; color: var(--muted); }
+  .samples code { color: var(--accent); }
+
+  /* ---- right: chat ---- */
+  .chat { display: flex; flex-direction: column; min-height: 0; height: 100%; }
+  .messages { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 22px 26px; display: flex; flex-direction: column; gap: 18px; }
+  .msg { max-width: 860px; }
+  .msg.user { align-self: flex-end; }
+  .bubble {
+    padding: 12px 16px; border-radius: var(--radius); line-height: 1.6; font-size: 14.5px;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .msg.user .bubble { background: var(--accent); color: #fff; border-bottom-right-radius: 4px; }
+  .msg.bot .bubble { background: var(--panel); border: 1px solid var(--border); border-bottom-left-radius: 4px; }
+  .msg .role { font-size: 11px; color: var(--muted); margin: 0 4px 5px; }
+  .msg.user .role { text-align: right; }
+
+  .crops { margin-top: 12px; display: flex; flex-direction: column; gap: 14px; }
+  .qgroup {
+    border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; background: var(--panel-2);
+  }
+  .qgroup .qhead {
+    display: flex; align-items: center; gap: 8px; padding: 8px 12px;
+    font-size: 12.5px; border-bottom: 1px solid var(--border); background: var(--panel);
+  }
+  .qgroup .qhead .tag {
+    font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted);
+  }
+  .qgroup .qhead .tag.cross { color: #ffcf7a; border-color: #5a4a2a; }
+  .qgroup .qhead .tag.single { color: var(--accent-2); }
+  .qgroup .qhead .err { color: var(--danger); font-size: 12px; }
+  .crop-imgs { display: flex; flex-wrap: wrap; gap: 12px; padding: 12px; }
+  .crop-card { width: 200px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: #fff; }
+  .crop-card .imgbox { background: #fff; cursor: zoom-in; display: flex; align-items: center; justify-content: center; min-height: 60px; }
+  .crop-card .imgbox img { max-width: 100%; display: block; }
+  .crop-card .cfoot {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 6px 8px; background: var(--panel); border-top: 1px solid var(--border);
+  }
+  .crop-card .cfoot .lbl { font-size: 11px; color: var(--muted); }
+  .crop-card .cfoot .acts { display: flex; gap: 6px; }
+  .iconbtn {
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
+    border-radius: 7px; padding: 3px 8px; font-size: 11px; cursor: pointer; text-decoration: none;
+  }
+  .iconbtn:hover { border-color: var(--accent); color: #fff; }
+
+  .meta-toggle { font-size: 12px; color: var(--muted); cursor: pointer; margin-top: 8px; user-select: none; }
+  .meta-toggle:hover { color: var(--accent); }
+  .meta-box { margin-top: 8px; font-size: 12px; color: var(--muted); background: #12152400; border-left: 2px solid var(--border); padding: 4px 10px; display: none; }
+  .meta-box.show { display: block; }
+  .meta-box .line { padding: 2px 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+  .composer { flex: 0 0 auto; border-top: 1px solid var(--border); padding: 14px 20px; display: flex; gap: 10px; background: rgba(15,18,32,.6); }
+  .composer textarea {
+    flex: 1; resize: none; height: 46px; max-height: 160px; padding: 12px 14px; border-radius: 12px;
+    border: 1px solid var(--border); background: var(--panel); color: var(--text); font-size: 14px; font-family: inherit;
+  }
+  .composer textarea:focus { outline: none; border-color: var(--accent); }
+  .composer button {
+    padding: 0 22px; border-radius: 12px; border: none; background: var(--accent); color: #fff;
+    font-size: 14px; font-weight: 600; cursor: pointer; white-space: nowrap;
+  }
+  .composer button:disabled { opacity: .5; cursor: not-allowed; }
+
+  .empty { color: var(--muted); text-align: center; margin: auto; max-width: 460px; }
+  .empty h2 { color: var(--text); font-weight: 600; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 14px; }
+  .chip { font-size: 13px; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); cursor: pointer; }
+  .chip:hover { border-color: var(--accent); }
+
+  .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid rgba(255,255,255,.3); border-top-color: #fff; border-radius: 50%; animation: spin .7s linear infinite; vertical-align: -2px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .typing { color: var(--muted); font-size: 13px; }
+  .progress {
+    display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted);
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 10px 14px; margin-bottom: 2px;
+  }
+  .progress .pmsg { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+  /* lightbox */
+  .lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.85); display: none; align-items: center; justify-content: center; z-index: 50; flex-direction: column; gap: 14px; }
+  .lightbox.show { display: flex; }
+  .lightbox img { max-width: 92vw; max-height: 82vh; border-radius: 10px; background: #fff; }
+  .lightbox .lb-bar { display: flex; gap: 12px; }
+  .lightbox .lb-bar a, .lightbox .lb-bar button { font-size: 14px; padding: 8px 18px; }
+  .toast { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); background: var(--danger); color: #fff; padding: 10px 18px; border-radius: 10px; font-size: 13px; z-index: 60; display: none; }
+  .toast.show { display: block; }
+</style>
+</head>
+<body>
+<header>
+  <h1>试卷智能裁剪问答</h1>
+  <span class="badge">glm-5v-turbo</span>
+  <div class="spacer"></div>
+  <span class="hint">上传试卷 → 提问 → 先裁剪目标题目再作答</span>
+</header>
+
+<div class="layout">
+  <aside class="side">
+    <div class="drop" id="drop">
+      <div class="big">📄</div>
+      <p><b>点击或拖入试卷图片</b><br />支持 PNG / JPG</p>
+      <input type="file" id="file" accept="image/png,image/jpeg" hidden />
+    </div>
+    <div id="sourceWrap" class="source-wrap" style="display:none">
+      <img id="sourceImg" alt="source" />
+      <div class="source-meta" id="sourceMeta"></div>
+    </div>
+    <div class="samples">
+      示例数据位于 <code>testpaper_data/</code>，例如 <code>SPM Ekonomi MCQ (1)_p001.png</code>。
+    </div>
+  </aside>
+
+  <main class="chat">
+    <div class="messages" id="messages">
+      <div class="empty" id="empty">
+        <h2>先上传一张试卷</h2>
+        <p>然后像这样提问，引擎会先把相关题目裁剪出来，再根据裁剪图作答。</p>
+        <div class="chips">
+          <span class="chip">分析第 1、4、9 题</span>
+          <span class="chip">第 3 题的答案是什么？</span>
+          <span class="chip">整张卷子有哪些题？逐题给答案</span>
+        </div>
+      </div>
+    </div>
+    <div class="composer">
+      <textarea id="input" placeholder="上传图片后，输入你的问题…（Enter 发送，Shift+Enter 换行）"></textarea>
+      <button id="send" disabled>发送</button>
+    </div>
+  </main>
+</div>
+
+<div class="lightbox" id="lightbox">
+  <img id="lbImg" alt="preview" />
+  <div class="lb-bar">
+    <a class="iconbtn" id="lbDownload" download>下载</a>
+    <button class="iconbtn" id="lbClose">关闭</button>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+let sessionId = null;
+
+const drop = $("#drop"), fileInput = $("#file");
+const messages = $("#messages"), input = $("#input"), sendBtn = $("#send");
+
+function toast(msg) {
+  const t = $("#toast"); t.textContent = msg; t.classList.add("show");
+  setTimeout(() => t.classList.remove("show"), 3500);
+}
+
+// ---------- upload ----------
+drop.addEventListener("click", () => fileInput.click());
+["dragover","dragenter"].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.add("drag"); }));
+["dragleave","drop"].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.remove("drag"); }));
+drop.addEventListener("drop", ev => { const f = ev.dataTransfer.files[0]; if (f) uploadFile(f); });
+fileInput.addEventListener("change", () => { if (fileInput.files[0]) uploadFile(fileInput.files[0]); });
+
+async function uploadFile(file) {
+  const fd = new FormData();
+  fd.append("image", file);
+  drop.querySelector("p").innerHTML = "<span class='spinner'></span> 上传中…";
+  try {
+    const r = await fetch("/api/upload", { method: "POST", body: fd });
+    if (!r.ok) throw new Error((await r.json()).detail || r.statusText);
+    const d = await r.json();
+    sessionId = d.session_id;
+    $("#sourceImg").src = d.image_url + "?t=" + Date.now();
+    $("#sourceWrap").style.display = "block";
+    $("#sourceMeta").textContent = `尺寸 ${d.size.width}×${d.size.height}px · 会话 ${sessionId}`;
+    drop.querySelector("p").innerHTML = "<b>点击或拖入试卷图片</b><br />可更换其它图片";
+    sendBtn.disabled = false;
+  } catch (e) {
+    drop.querySelector("p").innerHTML = "<b>点击或拖入试卷图片</b><br />支持 PNG / JPG";
+    toast("上传失败：" + e.message);
+  }
+}
+
+// ---------- chat ----------
+initChips();
+function initChips() {
+  document.querySelectorAll(".chip").forEach(c =>
+    c.addEventListener("click", () => { input.value = c.textContent; input.focus(); }));
+}
+
+input.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ask(); }
+});
+sendBtn.addEventListener("click", ask);
+
+function addUserMsg(text) {
+  $("#empty")?.remove();
+  const el = document.createElement("div");
+  el.className = "msg user";
+  el.innerHTML = `<div class="role">你</div><div class="bubble"></div>`;
+  el.querySelector(".bubble").textContent = text;
+  messages.appendChild(el);
+  messages.scrollTop = messages.scrollHeight;
+}
+
+function addBotMsg() {
+  const el = document.createElement("div");
+  el.className = "msg bot";
+  el.innerHTML = `<div class="role">glm-5v-turbo 引擎</div>`
+    + `<div class="progress"><span class="spinner"></span> <span class="pmsg">正在解析问题…</span></div>`
+    + `<div class="bubble" style="display:none"></div>`
+    + `<div class="crops"></div>`;
+  messages.appendChild(el);
+  messages.scrollTop = messages.scrollHeight;
+  return el;
+}
+
+function autoscroll() {
+  const nearBottom = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 160;
+  if (nearBottom) messages.scrollTop = messages.scrollHeight;
+}
+
+async function ask() {
+  const q = input.value.trim();
+  if (!q) return;
+  if (!sessionId) { toast("请先上传试卷图片"); return; }
+  addUserMsg(q);
+  input.value = "";
+  sendBtn.disabled = true;
+  const bot = addBotMsg();
+  const progress = bot.querySelector(".progress");
+  const pmsg = bot.querySelector(".pmsg");
+  const collected = { targets: [], notes: [], log: [], thinking: null };
+
+  const fd = new FormData();
+  fd.append("session_id", sessionId);
+  fd.append("question", q);
+
+  try {
+    const r = await fetch("/api/ask_stream", { method: "POST", body: fd });
+    if (!r.ok) {
+      let msg = r.statusText;
+      try { msg = (await r.json()).detail || msg; } catch (_) {}
+      throw new Error(msg);
+    }
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        let evt;
+        try { evt = JSON.parse(line); } catch (_) { continue; }
+        handleEvent(evt, bot, pmsg, collected);
+        autoscroll();
+      }
+    }
+  } catch (e) {
+    progress.remove();
+    const bubble = bot.querySelector(".bubble");
+    bubble.style.display = "block";
+    bubble.textContent = "出错了：" + e.message;
+  } finally {
+    sendBtn.disabled = false;
+    autoscroll();
+  }
+}
+
+function handleEvent(evt, bot, pmsg, collected) {
+  switch (evt.type) {
+    case "log":
+      collected.log.push(evt.msg);
+      pmsg.textContent = evt.msg;
+      break;
+    case "meta":
+      collected.targets = evt.targets || [];
+      collected.notes = evt.notes || [];
+      break;
+    case "crops":
+      renderCrops(bot, evt.crops || []);
+      break;
+    case "answer": {
+      collected.thinking = evt.thinking || null;
+      bot.querySelector(".progress")?.remove();
+      const bubble = bot.querySelector(".bubble");
+      bubble.style.display = "block";
+      bubble.textContent = (evt.answer && evt.answer.trim())
+        ? evt.answer
+        : "（模型没有返回文字答案，请查看上方裁剪结果与日志）";
+      break;
+    }
+    case "done":
+      bot.querySelector(".progress")?.remove();
+      renderMeta(bot, collected);
+      break;
+    case "error": {
+      bot.querySelector(".progress")?.remove();
+      const b = bot.querySelector(".bubble");
+      b.style.display = "block";
+      b.textContent = "出错了：" + evt.msg;
+      break;
+    }
+  }
+}
+
+function renderCrops(bot, crops) {
+  const cropsEl = bot.querySelector(".crops");
+  cropsEl.innerHTML = "";
+  crops.forEach(g => {
+    const group = document.createElement("div");
+    group.className = "qgroup";
+    const tagCls = g.type === "cross-column" ? "cross" : "single";
+    const tagTxt = g.type === "cross-column" ? "跨栏" : "单栏";
+    let head = `<div class="qhead"><b>第 ${g.q} 题</b><span class="tag ${tagCls}">${tagTxt}</span>`;
+    if (g.reason) head += `<span class="tag">${g.reason}</span>`;
+    if (g.error) head += `<span class="err">⚠ ${g.error}</span>`;
+    head += `</div>`;
+    let body = `<div class="crop-imgs">`;
+    (g.images || []).forEach(im => {
+      const roleTxt = im.role ? `${im.role} · ` : "";
+      body += `
+        <div class="crop-card">
+          <div class="imgbox" onclick="openLB('${im.url}','${im.filename}')">
+            <img src="${im.url}" alt="${im.filename}" />
+          </div>
+          <div class="cfoot">
+            <span class="lbl">${roleTxt}${im.size[0]}×${im.size[1]}</span>
+            <span class="acts">
+              <a class="iconbtn" href="${im.url}" download="${im.filename}">下载</a>
+              <button class="iconbtn" onclick="openLB('${im.url}','${im.filename}')">预览</button>
+            </span>
+          </div>
+        </div>`;
+    });
+    body += `</div>`;
+    group.innerHTML = head + body;
+    cropsEl.appendChild(group);
+  });
+}
+
+function renderMeta(bot, d) {
+  const cropsEl = bot.querySelector(".crops");
+  bot.querySelector(".meta")?.remove();
+  const meta = document.createElement("div");
+  meta.className = "meta";
+  const lines = [];
+  if (d.targets?.length) lines.push("目标题号：" + d.targets.join(", "));
+  (d.notes || []).forEach(n => lines.push("注意：" + n));
+  (d.log || []).forEach(l => lines.push(l));
+  if (d.thinking) lines.push("——模型思考——\n" + d.thinking);
+  if (lines.length) {
+    const id = "m" + Math.random().toString(36).slice(2, 8);
+    meta.innerHTML = `<div class="meta-toggle" onclick="document.getElementById('${id}').classList.toggle('show')">▸ 查看执行过程 / 日志</div>
+      <div class="meta-box" id="${id}">${lines.map(l => `<div class="line">${escapeHtml(l)}</div>`).join("")}</div>`;
+    cropsEl.appendChild(meta);
+  }
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+}
+
+// ---------- lightbox ----------
+function openLB(url, filename) {
+  $("#lbImg").src = url;
+  const dl = $("#lbDownload");
+  dl.href = url; dl.setAttribute("download", filename || "crop.png");
+  $("#lightbox").classList.add("show");
+}
+$("#lbClose").addEventListener("click", () => $("#lightbox").classList.remove("show"));
+$("#lightbox").addEventListener("click", (e) => { if (e.target.id === "lightbox") $("#lightbox").classList.remove("show"); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("#lightbox").classList.remove("show"); });
+</script>
+</body>
+</html>

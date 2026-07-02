@@ -1,0 +1,281 @@
+"""FastAPI backend for the testpaper bbox + Q&A demo.
+
+Endpoints:
+    POST /api/upload        multipart image -> {session_id, image_url, size}
+    POST /api/ask           {session_id, question} -> {answer, crops, pipeline, log}
+    GET  /uploads/...       serve the uploaded paper image
+    GET  /crops/...         serve cropped question images
+    GET  /                  the single-page frontend
+
+The whole engine is the hardcoded glm-5v-turbo workflow: on /ask it first
+crops the relevant objective questions, then answers using those crops.
+"""
+
+from __future__ import annotations
+
+import json
+import queue
+import shutil
+import sys
+import threading
+import uuid
+from pathlib import Path
+
+from fastapi import FastAPI, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from PIL import Image
+
+# Make the sibling `workflow` package importable when run from anywhere.
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from workflow import answer_with_crops, run_bbox_pipeline  # noqa: E402
+from workflow.crop import crop_boxes  # noqa: E402
+
+DATA_DIR = _ROOT / "server" / "_data"
+UPLOAD_DIR = DATA_DIR / "uploads"
+CROP_DIR = DATA_DIR / "crops"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+for d in (UPLOAD_DIR, CROP_DIR):
+    d.mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title="Testpaper BBox Q&A", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.mount("/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
+app.mount("/crops", StaticFiles(directory=str(CROP_DIR)), name="crops")
+
+# In-memory session store: session_id -> {"image_path": str}
+_SESSIONS: dict[str, dict] = {}
+
+_ALLOWED_EXT = {".png", ".jpg", ".jpeg"}
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(str(STATIC_DIR / "index.html"))
+
+
+@app.post("/api/upload")
+async def upload(image: UploadFile) -> JSONResponse:
+    ext = Path(image.filename or "").suffix.lower()
+    if ext not in _ALLOWED_EXT:
+        raise HTTPException(400, f"仅支持 {sorted(_ALLOWED_EXT)}，收到 {ext or '未知'}")
+
+    session_id = uuid.uuid4().hex[:12]
+    # glm-5v-turbo only accepts jpg/jpeg/png; normalize everything to PNG.
+    raw_path = UPLOAD_DIR / f"{session_id}_raw{ext}"
+    with raw_path.open("wb") as f:
+        shutil.copyfileobj(image.file, f)
+
+    try:
+        img = Image.open(raw_path).convert("RGB")
+    except Exception as e:
+        raw_path.unlink(missing_ok=True)
+        raise HTTPException(400, f"无法读取图片：{e}")
+
+    png_path = UPLOAD_DIR / f"{session_id}.png"
+    img.save(png_path)
+    if raw_path != png_path:
+        raw_path.unlink(missing_ok=True)
+
+    _SESSIONS[session_id] = {"image_path": str(png_path)}
+    return JSONResponse(
+        {
+            "session_id": session_id,
+            "image_url": f"/uploads/{png_path.name}",
+            "size": {"width": img.width, "height": img.height},
+        }
+    )
+
+
+@app.post("/api/ask")
+async def ask(session_id: str = Form(...), question: str = Form(...)) -> JSONResponse:
+    payload = _run_ask_collect(session_id, question)
+    return JSONResponse(payload)
+
+
+@app.post("/api/ask_stream")
+async def ask_stream(session_id: str = Form(...), question: str = Form(...)) -> StreamingResponse:
+    """Same as /api/ask but streams progress as newline-delimited JSON.
+
+    Each line is a JSON event: {"type": "log"|"crops"|"answer"|"done"|"error", ...}.
+    The frontend renders logs live and shows crops before the slow answer call,
+    so a 1–3 minute request never looks frozen.
+    """
+    sess = _SESSIONS.get(session_id)
+    if not sess:
+        raise HTTPException(404, "会话不存在，请先上传图片。")
+    q = (question or "").strip()
+    if not q:
+        raise HTTPException(400, "问题不能为空。")
+
+    events: "queue.Queue[dict | None]" = queue.Queue()
+
+    def emit(evt: dict) -> None:
+        events.put(evt)
+
+    def worker() -> None:
+        try:
+            _run_ask(session_id, q, emit)
+        except Exception as e:  # pragma: no cover - defensive
+            emit({"type": "error", "msg": f"服务器内部错误：{e}"})
+        finally:
+            events.put(None)  # sentinel: stream finished
+
+    threading.Thread(target=worker, daemon=True).start()
+
+    def generate():
+        while True:
+            evt = events.get()
+            if evt is None:
+                break
+            yield json.dumps(evt, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(
+        generate(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def _run_ask(session_id: str, question: str, emit) -> None:
+    """Core engine: crop first, then answer. Emits progress events via `emit`."""
+    sess = _SESSIONS.get(session_id)
+    if not sess:
+        emit({"type": "error", "msg": "会话不存在，请先上传图片。"})
+        return
+    image_path = sess["image_path"]
+
+    def _log(msg: str) -> None:
+        emit({"type": "log", "msg": msg})
+
+    # 1) crop first — run the bbox workflow.
+    try:
+        pipeline = run_bbox_pipeline(image_path, question, log=_log)
+    except Exception as e:
+        emit({"type": "error", "msg": f"裁剪流程失败：{e}"})
+        return
+
+    emit({"type": "meta", "targets": pipeline.targets, "notes": pipeline.notes})
+
+    # 2) crop each question's boxes to disk.
+    session_crop_dir = CROP_DIR / session_id
+    session_crop_dir.mkdir(parents=True, exist_ok=True)
+    ask_id = uuid.uuid4().hex[:6]
+
+    crops_payload: list[dict] = []
+    crop_paths_for_answer: list[str] = []
+    q_labels: list[str] = []
+
+    for qr in pipeline.questions:
+        if not qr.boxes:
+            crops_payload.append({"q": qr.q, "type": qr.type, "error": qr.error, "images": []})
+            continue
+        prefix = f"{ask_id}_q{qr.q}"
+        try:
+            saved = crop_boxes(image_path, qr.boxes, str(session_crop_dir), prefix)
+        except Exception as e:
+            crops_payload.append({"q": qr.q, "type": qr.type, "error": f"裁剪失败：{e}", "images": []})
+            continue
+
+        images = []
+        for part_idx, item in enumerate(saved):
+            url = f"/crops/{session_id}/{item['filename']}"
+            crop_paths_for_answer.append(item["path"])
+            role = _part_role(qr, part_idx, len(saved))
+            images.append(
+                {
+                    "url": url,
+                    "filename": item["filename"],
+                    "box_norm": item["box_norm"],
+                    "box_px": item["box_px"],
+                    "size": item["size"],
+                    "role": role,
+                }
+            )
+            q_labels.append(f"第{qr.q}题" + (f"（{role}）" if role else ""))
+        crops_payload.append(
+            {"q": qr.q, "type": qr.type, "reason": qr.reason, "error": None, "images": images}
+        )
+
+    # Push crops to the client BEFORE the slow answer call.
+    emit({"type": "crops", "crops": crops_payload})
+
+    # 3) answer using the crops.
+    if crop_paths_for_answer:
+        _log(f"正在根据 {len(crop_paths_for_answer)} 张裁剪图作答（可能需要 30–90 秒）…")
+        ans = answer_with_crops(crop_paths_for_answer, question, q_labels, log=_log)
+        if ans.get("success"):
+            emit({"type": "answer", "answer": ans.get("content", ""), "thinking": ans.get("thinking")})
+        else:
+            emit({"type": "answer", "answer": "", "thinking": None})
+            _log(f"回答失败：{ans.get('error')}")
+    else:
+        emit({"type": "answer", "answer": "", "thinking": None})
+        _log("没有成功裁剪出任何题目，无法作答。")
+
+    emit({"type": "done"})
+
+
+def _run_ask_collect(session_id: str, question: str) -> dict:
+    """Non-streaming variant: run the engine and collect all events into one payload."""
+    payload: dict = {
+        "session_id": session_id,
+        "question": question,
+        "targets": [],
+        "answer": "",
+        "thinking": None,
+        "crops": [],
+        "notes": [],
+        "log": [],
+    }
+    error_holder: dict = {}
+
+    def emit(evt: dict) -> None:
+        t = evt.get("type")
+        if t == "log":
+            payload["log"].append(evt["msg"])
+        elif t == "meta":
+            payload["targets"] = evt.get("targets", [])
+            payload["notes"] = evt.get("notes", [])
+        elif t == "crops":
+            payload["crops"] = evt.get("crops", [])
+        elif t == "answer":
+            payload["answer"] = evt.get("answer", "")
+            payload["thinking"] = evt.get("thinking")
+        elif t == "error":
+            error_holder["msg"] = evt["msg"]
+
+    sess = _SESSIONS.get(session_id)
+    if not sess:
+        raise HTTPException(404, "会话不存在，请先上传图片。")
+    q = (question or "").strip()
+    if not q:
+        raise HTTPException(400, "问题不能为空。")
+
+    _run_ask(session_id, q, emit)
+    if error_holder:
+        raise HTTPException(500, error_holder["msg"])
+    return payload
+
+
+def _part_role(qr, part_idx: int, total: int) -> str:
+    """Human label for a crop part (mainly for cross-column stem/options)."""
+    if qr.type == "cross-column" and total == 2:
+        return "题干" if part_idx == 0 else "选项"
+    return ""
+
+
+@app.get("/api/health")
+def health() -> dict:
+    return {"ok": True, "sessions": len(_SESSIONS)}
