@@ -2,3 +2,8 @@ server/_data/
 __pycache__/
 *.pyc
 .env
+
+# generated OCR/crop outputs (experiments)
+experiments/ocr_crops/
+experiments/ocr_crops_fizik/
+experiments/ocr_crops_mate/
