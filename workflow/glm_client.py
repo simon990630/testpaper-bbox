@@ -21,10 +21,6 @@ DEFAULT_OCR_URL = "https://open.bigmodel.cn/api/paas/v4/layout_parsing"
 DEFAULT_OCR_MODEL = "glm-ocr"
 DEFAULT_TIMEOUT = 180
 
-# Fallback project key (same as the glm-vision skill). Real deployments should
-# set ZHIPU_API_KEY in the environment or a .env file.
-_FALLBACK_API_KEY = "[REMOVED]"
-
 SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png"}
 IMAGE_MIME_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 MAX_IMAGE_SIZE_MB = 5
@@ -53,8 +49,13 @@ def _load_dotenv_once() -> None:
 
 
 def get_api_key() -> str:
+    """Return the Zhipu API key from env / .env, or empty string if not set.
+
+    Callers are responsible for surfacing the missing-key error to their
+    callers (raise or return an error dict). See .env.example for setup.
+    """
     _load_dotenv_once()
-    return os.getenv("ZHIPU_API_KEY", "").strip() or _FALLBACK_API_KEY
+    return os.getenv("ZHIPU_API_KEY", "").strip()
 
 
 def get_api_url() -> str:
