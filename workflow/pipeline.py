@@ -253,6 +253,11 @@ class _Question:
         self.verify: dict | None = None
         self.refined = False
         self._nudges: dict[str, float] | None = None
+        # Batched-LLM verdict (new Step 2). When set, overrides groups-based
+        # box/type/reason emission. Boxes are 0-1000 normalized.
+        self.final_boxes_norm: list[list[float]] | None = None
+        self.final_type: str | None = None
+        self.final_reason: str | None = None
 
     def boxes_px(self):
         return [_union([e.box for e in g]) for g in self.groups if g]
@@ -276,8 +281,11 @@ def _group_question(cols, ci, pi, H) -> _Question:
 
     inline_opts = any(_has_options(e.content) for e in span)
     q = _anchor_num(anchor.content)
-    if len(span) == 1 and not inline_opts and ci + 1 < len(cols):
-        # anchor alone at column bottom -> options wrapped to next column top.
+    if not inline_opts and ci + 1 < len(cols):
+        # No A/B/C/D found below the stem in this column -> options wrapped
+        # to top of next column. span may be just the anchor (short stem) or
+        # anchor + figure + caption (e.g. "Rajah 5" geometry questions), so
+        # group[0] is the whole span, not just the anchor.
         nxt = cols[ci + 1]
         first = _next_anchor_pos(nxt, -1)
         above = [e for e in nxt[:first] if not _is_noise(e, H)]
@@ -285,14 +293,68 @@ def _group_question(cols, ci, pi, H) -> _Question:
                [e for e in above if OPTION_LABEL_RE.match(e.content)]
         if cand:
             opt_block = cand[-1]
-            return _Question(q, [[anchor], [opt_block]],
+            return _Question(q, [span, [opt_block]],
                              reason="Cross-column: stem at bottom of this column, options wrapped to top of next column")
 
     return _Question(q, [span])
 
 
-def _build_questions(ocr_result: dict, targets):
-    """Map raw OCR JSON -> (W, H, elems, margins, available, [_Question, ...])."""
+def _filter_phantom_anchors(
+    anchors: list[tuple[int, int, int]],
+    *,
+    log: Callable[[str], None] | None = None,
+) -> tuple[list[tuple[int, int, int]], list[str]]:
+    """Drop phantom anchors produced by OCR misreads.
+
+    A common failure mode: an option label like ``D.`` gets misread as ``16.``,
+    injecting a spurious question number into the sequence. Rule: an anchor is
+    treated as a phantom if both neighbors are close to each other (<=2 apart)
+    while it sits far from both (>=3 apart). Only triggers when there are >=3
+    anchors.
+
+    Operates in reading order (col, then pi), so it works for cross-column
+    sequences like ``[Q6 col0, Q7 col1, Q16 col1, Q8 col1, Q9 col1]``.
+    """
+    _log = log or (lambda _m: None)
+    notes: list[str] = []
+    if len(anchors) < 3:
+        return list(anchors), notes
+
+    current = sorted(anchors, key=lambda a: (a[1], a[2]))  # reading order
+    while len(current) >= 3:
+        nums = [a[0] for a in current]
+        phantom_idx = None
+        for i in range(1, len(current) - 1):
+            prev_n, cur_n, next_n = nums[i - 1], nums[i], nums[i + 1]
+            if (abs(cur_n - prev_n) >= 3 and abs(cur_n - next_n) >= 3
+                    and abs(prev_n - next_n) <= 2):
+                phantom_idx = i
+                break
+        if phantom_idx is None:
+            break
+        phantom = current.pop(phantom_idx)
+        note = (f"OCR sequence anomaly: Q{phantom[0]} at (col{phantom[1]},pi{phantom[2]}) "
+                f"sits between Q{nums[phantom_idx - 1]} and Q{nums[phantom_idx + 1]} "
+                f"(likely an option 'D.' misread as '{phantom[0]}.'), dropped as phantom anchor")
+        notes.append(note)
+        _log(note)
+    return current, notes
+
+
+def _detect_anchors(ocr_result: dict, *, log: Callable[[str], None] | None = None):
+    """Run column assignment + anchor detection + phantom filtering.
+
+    Returns ``(W, H, elems, margins, cols, anchors, phantom_notes)`` where
+    ``anchors`` is the cleaned ``(n, ci, pi)`` list, sorted by question number.
+
+    Memoized on the OCR dict so multiple callers in one pipeline run (e.g.
+    ``_available_from_ocr`` then ``_build_questions``) don't re-log the same
+    phantom notes.
+    """
+    cached = ocr_result.get("_bbox_anchors_cache")
+    if cached is not None:
+        return cached
+
     page = ocr_result["data_info"]["pages"][0]
     W, H = int(page["width"]), int(page["height"])
     elems = [Elem(e, W, H) for e in ocr_result["layout_details"][0]]
@@ -305,7 +367,16 @@ def _build_questions(ocr_result: dict, targets):
             n = _anchor_num(e.content)
             if n is not None and 1 <= n <= 60 and e.box[3] < 0.97 * H:
                 anchors.append((n, ci, pi))
+    anchors, phantom_notes = _filter_phantom_anchors(anchors, log=log)
     anchors.sort()
+    out = (W, H, elems, margins, cols, anchors, phantom_notes)
+    ocr_result["_bbox_anchors_cache"] = out
+    return out
+
+
+def _build_questions(ocr_result: dict, targets, *, log: Callable[[str], None] | None = None):
+    """Map raw OCR JSON -> (W, H, elems, margins, available, [_Question, ...], phantom_notes)."""
+    W, H, elems, margins, cols, anchors, phantom_notes = _detect_anchors(ocr_result, log=log)
     available = [n for n, _, _ in anchors]
     index = {n: (ci, pi) for n, ci, pi in anchors}
 
@@ -317,7 +388,7 @@ def _build_questions(ocr_result: dict, targets):
             continue
         ci, pi = index[q]
         questions.append(_group_question(cols, ci, pi, H))
-    return W, H, elems, margins, available, questions
+    return W, H, elems, margins, available, questions, phantom_notes
 
 
 # ---------------------------------------------------------------------------
@@ -539,13 +610,176 @@ def _resolve_targets_with_ocr(
 
 def _available_from_ocr(ocr_result: dict, *, log: Callable[[str], None] | None = None) -> list[int]:
     _log = log or (lambda _m: None)
-    page = ocr_result["data_info"]["pages"][0]
-    W, H = int(page["width"]), int(page["height"])
-    elems = [Elem(e, W, H) for e in ocr_result["layout_details"][0]]
-    nums = sorted({n for n in (_anchor_num(e.content) for e in elems)
-                   if n is not None and 1 <= n <= 60})
+    W, H, elems, margins, cols, anchors, phantom_notes = _detect_anchors(ocr_result, log=_log)
+    nums = sorted({n for n, _, _ in anchors})
     _log(f"OCR anchors enumerated question numbers: {nums}")
     return nums
+
+
+# ---------------------------------------------------------------------------
+# Step 2 — batched LLM verify: glm-5v-turbo sees the whole page + all OCR
+# blocks and emits final per-question normalized boxes in one call.
+# Replaces the old per-question VERIFY + REFINE two-step.
+# ---------------------------------------------------------------------------
+
+
+def _format_ocr_blocks_for_prompt(ocr_result: dict) -> str:
+    """Flatten layout_details into prompt text. Each line:
+    `[idx] label: content_snippet bbox=[x1,y1,x2,y2]` (0-1000 normalized)."""
+    page = ocr_result["data_info"]["pages"][0]
+    W, H = int(page["width"]), int(page["height"])
+    blocks = ocr_result["layout_details"][0]
+    lines: list[str] = []
+    for idx, b in enumerate(blocks):
+        e = Elem(b, W, H)
+        content = (e.content or "").strip().replace("\n", " ")
+        if len(content) > 80:
+            content = content[:80] + "…"
+        bbox = [
+            round(e.box[0] / W * 1000),
+            round(e.box[1] / H * 1000),
+            round(e.box[2] / W * 1000),
+            round(e.box[3] / H * 1000),
+        ]
+        content_repr = content if content else "(empty)"
+        lines.append(
+            f"[{idx}] {e.label}: {content_repr} "
+            f"bbox=[{bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}]"
+        )
+    return "\n".join(lines)
+
+
+def _resolve_target_instruction(
+    image_path: str,
+    question: str,
+    ocr_result: dict,
+    *,
+    log: Callable[[str], None] | None = None,
+) -> tuple[str, list[int]]:
+    """Decide what to tell the LLM. Returns (instruction_text, fallback_targets).
+
+    instruction_text is the string plugged into the prompt's {targets}: either
+    "ALL" or a str-list like "[1, 4, 10]". fallback_targets is the OCR-enumerated
+    list for PipelineResult display when instruction is "ALL" (model may return
+    a different set, that's authoritative — fallback is just for early display).
+    """
+    _log = log or (lambda _m: None)
+    kind, nums = parse_intent(question)
+    if kind == "list" and nums:
+        _log(f"Intent (rules): questions {nums}")
+        return str(nums), nums
+    if kind == ALL:
+        _log("Intent (rules): whole paper → tell LLM ALL")
+        fallback = _available_from_ocr(ocr_result, log=_log)
+        return "ALL", fallback
+
+    _log("Intent (model): determining which questions are involved…")
+    res = call_glm([image_path], prompts.INTENT.format(question=question), thinking=False)
+    if not res.get("success"):
+        _log(f"Intent model call failed, falling back to ALL: {res.get('error')}")
+        return "ALL", _available_from_ocr(ocr_result, log=_log)
+    try:
+        obj = extract_json(res["content"])
+        target = obj.get("target")
+    except ValueError:
+        target = None
+    if isinstance(target, list) and target:
+        cleaned = [int(x) for x in target if str(x).strip().lstrip("-").isdigit()]
+        if cleaned:
+            _log(f"Intent (model): questions {cleaned}")
+            return str(cleaned), cleaned
+    _log("Intent (model): judged as whole paper → ALL")
+    return "ALL", _available_from_ocr(ocr_result, log=_log)
+
+
+def _verify_batched_llm(
+    image_path: str,
+    ocr_result: dict,
+    target_instruction: str,
+    *,
+    log: Callable[[str], None] | None = None,
+) -> list[dict]:
+    """One glm-5v-turbo call over the whole page. Returns parsed `results` list."""
+    _log = log or (lambda _m: None)
+    blocks_text = _format_ocr_blocks_for_prompt(ocr_result)
+    n_blocks = ocr_result["layout_details"][0].__len__()
+    prompt = prompts.BBOX_BATCHED.format(
+        ocr_blocks=blocks_text, targets=target_instruction
+    )
+    _log(f"Step 2 glm-5v-turbo batched verify: {n_blocks} OCR blocks, "
+         f"targets={target_instruction}…")
+    res = call_glm(
+        [image_path], prompt,
+        thinking=True, temperature=0.2, top_p=0.6, timeout=240,
+    )
+    if not res.get("success"):
+        _log(f"Step 2 FAILED: {res.get('error')}")
+        return []
+    content = res.get("content") or ""
+    try:
+        parsed = extract_json(content)
+    except ValueError:
+        _log(f"Step 2 FAILED: could not parse JSON from model output "
+             f"(head: {content[:200]!r})")
+        return []
+    if not isinstance(parsed, dict):
+        _log(f"Step 2 FAILED: model output top-level not a JSON object")
+        return []
+    results = parsed.get("results")
+    if not isinstance(results, list):
+        _log(f"Step 2 FAILED: 'results' is not a list")
+        return []
+    _log(f"Step 2 done: model returned {len(results)} question(s)")
+    return results
+
+
+def _apply_llm_results(llm_results: list[dict]) -> tuple[list[_Question], list[str]]:
+    """Convert LLM verdict list to internal _Question objects (sorted by q).
+
+    Returns (questions, notes). Notes captures validation drops (invalid coords,
+    missing fields). Each _Question has final_boxes_norm / final_type /
+    final_reason set; groups stays empty (the LLM owns the geometry now).
+    """
+    questions: list[_Question] = []
+    notes: list[str] = []
+    seen_qs: set[int] = set()
+    for r in llm_results:
+        if not isinstance(r, dict):
+            continue
+        q = r.get("q")
+        if not isinstance(q, int):
+            notes.append(f"Dropped LLM result without integer q: {r!r:.100}")
+            continue
+        if q in seen_qs:
+            notes.append(f"Duplicate q={q} in LLM output, kept first")
+            continue
+        raw_boxes = r.get("boxes") or []
+        clean: list[list[float]] = []
+        for b in raw_boxes:
+            if not (isinstance(b, (list, tuple)) and len(b) == 4):
+                continue
+            try:
+                x1, y1, x2, y2 = [float(v) for v in b]
+            except (TypeError, ValueError):
+                continue
+            if not (0 <= x1 < x2 <= 1000 and 0 <= y1 < y2 <= 1000):
+                notes.append(f"Q{q}: dropped out-of-range or degenerate box {b}")
+                continue
+            clean.append([x1, y1, x2, y2])
+        if not clean:
+            notes.append(f"Q{q}: no valid boxes after validation, dropped")
+            continue
+        ques = _Question(q=q, groups=[], reason="")
+        ques.final_boxes_norm = clean
+        ques.final_type = r.get("type") or ("cross-column" if len(clean) > 1 else "single")
+        ques.final_reason = (r.get("notes") or "").strip() or None
+        questions.append(ques)
+        seen_qs.add(q)
+    questions.sort(key=lambda x: x.q)
+    return questions, notes
+
+
+
 
 
 def run_bbox_pipeline(
@@ -553,81 +787,91 @@ def run_bbox_pipeline(
     question: str,
     *,
     targets: list[int] | None = None,
+    language: str | None = None,
     log: Callable[[str], None] | None = None,
-    max_workers: int = 4,
+    max_workers: int | None = None,
 ) -> PipelineResult:
-    """Run the OCR -> verify -> refine bbox pipeline.
+    """Run the OCR -> batched-LLM bbox pipeline.
 
-    One ``layout_parsing`` call seeds the geometry; one glm-5v-turbo call per
-    question verifies & refines the candidate box. Returns a
+    One ``layout_parsing`` call seeds OCR layout blocks; ONE glm-5v-turbo call
+    over the whole page validates & emits final per-question boxes (type-
+    agnostic: handles both objective MCQ and subjective questions). Returns a
     :class:`PipelineResult` with ``boxes`` in 0–1000 normalized space.
+
+    ``language`` is forwarded to GLM-OCR (e.g. "MAL", "ENG"); ``None`` keeps
+    the server default (CHN_ENG). ``max_workers`` is kept in the signature for
+    API compatibility but no longer used (the new flow is a single LLM call).
     """
     _log = log or (lambda _m: None)
+    _ = max_workers  # accepted for API compat, no longer used
 
     # --- Step 1: OCR (image-only, no prompt) ---------------------------------
     if not Path(image_path).exists():
         raise RuntimeError(f"image not found: {image_path}")
-    _log("Step 1 GLM-OCR layout_parsing: reading the layout…")
+    _log(f"Step 1 GLM-OCR layout_parsing: reading the layout"
+         f"{f' (language={language})' if language else ''}…")
     try:
-        ocr_result = call_layout_parsing(image_path)
+        ocr_result = call_layout_parsing(image_path, language=language)
     except Exception as e:
         raise RuntimeError(f"OCR layout_parsing call failed: {e}")
 
-    # Resolve targets now, reusing the OCR result for the ALL branch.
-    if targets is None:
-        targets = _resolve_targets_with_ocr(image_path, question, ocr_result, log=_log)
+    page = ocr_result["data_info"]["pages"][0]
+    W, H = int(page["width"]), int(page["height"])
+    n_blocks = len(ocr_result["layout_details"][0])
+    _log(f"Step 1 done: page {W}x{H}, {n_blocks} OCR layout blocks")
 
-    result = PipelineResult(image_path=image_path, targets=targets)
-    if not targets:
+    # Resolve intent — produce (prompt instruction, fallback target list).
+    # The LLM uses the instruction; the fallback list is just for early display.
+    if targets is None:
+        target_instruction, fallback_targets = _resolve_target_instruction(
+            image_path, question, ocr_result, log=_log,
+        )
+    else:
+        target_instruction = str(targets)
+        fallback_targets = targets
+
+    result = PipelineResult(image_path=image_path, targets=fallback_targets)
+    if not fallback_targets and target_instruction != "ALL":
         result.notes.append("No target questions resolved.")
         return result
 
-    W, H, all_elems, margins, available, questions = _build_questions(ocr_result, targets)
-    _log(f"Step 1 done: page {W}x{H}, column margins {[round(m) for m in margins]}, "
-         f"OCR anchors {available}, targets {targets}")
+    # --- Step 2: one batched glm-5v-turbo call over the whole page -----------
+    llm_results = _verify_batched_llm(
+        image_path, ocr_result, target_instruction, log=_log,
+    )
+    questions, validation_notes = _apply_llm_results(llm_results)
+    result.notes.extend(validation_notes)
+    if not questions:
+        result.notes.append("LLM returned no valid questions.")
+        return result
 
-    missing = [q for q in targets if q not in available]
-    if missing:
-        result.notes.append(f"Question numbers not found in layout: {missing}")
-
-    # --- Steps 2 + 3: verify each candidate with glm-5v-turbo, then refine ---
-    def _do(ques: _Question) -> None:
-        if not ques.groups:
-            return
-        ques.verify = _verify_question(image_path, ques, W, H)
-        _refine_question(ques, ques.verify or {}, all_elems, W, H)
-
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        list(pool.map(_do, questions))
+    # Authoritative target list is what the model actually found.
+    result.targets = [q.q for q in questions]
 
     # --- Emit results in QuestionResult shape --------------------------------
     out_questions: list[QuestionResult] = []
     ok = 0
     for ques in questions:
-        if not ques.groups:
-            out_questions.append(QuestionResult(
-                q=ques.q, type="single",
-                error="Question number not found in layout"))
-            continue
-        boxes_px = _final_boxes_px(ques, W, H)
-        boxes_norm = [_to_norm(b, W, H) for b in boxes_px]
-        qtype = "cross-column" if len(ques.groups) == 2 else "single"
+        boxes_norm = ques.final_boxes_norm or []
+        # Round + clamp for output stability.
+        boxes_norm = [
+            [max(0, min(1000, int(round(v)))) for v in b]
+            for b in boxes_norm
+        ]
+        qtype = ques.final_type or ("cross-column" if len(boxes_norm) > 1 else "single")
         out_questions.append(QuestionResult(
             q=ques.q,
             type=qtype,
             boxes=boxes_norm,
-            reason=ques.reason or None,
-            ocr={
-                "available": available,
-                "column_margins": [round(m) for m in margins],
-            },
+            reason=ques.final_reason,
+            ocr={"n_blocks": n_blocks},
             error=None if boxes_norm else "Failed to produce a valid box",
         ))
         if boxes_norm:
             ok += 1
 
     result.questions = out_questions
-    _log(f"Step 2/3 done: {ok}/{len(out_questions)} question(s) boxed successfully")
+    _log(f"Step 2 done: {ok}/{len(out_questions)} question(s) boxed successfully")
     return result
 
 

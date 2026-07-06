@@ -72,7 +72,8 @@ async def upload(image: UploadFile) -> JSONResponse:
         raise HTTPException(400, f"Only {sorted(_ALLOWED_EXT)} supported, got {ext or 'unknown'}")
 
     session_id = uuid.uuid4().hex[:12]
-    # glm-5v-turbo only accepts jpg/jpeg/png; normalize everything to PNG.
+    # glm-5v-turbo accepts jpg/jpeg/png; normalize to JPEG — PNG on photos
+    # easily blows past the 5MB API limit (a 5MB phone-JPG becomes ~10MB PNG).
     raw_path = UPLOAD_DIR / f"{session_id}_raw{ext}"
     with raw_path.open("wb") as f:
         shutil.copyfileobj(image.file, f)
@@ -83,16 +84,16 @@ async def upload(image: UploadFile) -> JSONResponse:
         raw_path.unlink(missing_ok=True)
         raise HTTPException(400, f"Cannot read image: {e}")
 
-    png_path = UPLOAD_DIR / f"{session_id}.png"
-    img.save(png_path)
-    if raw_path != png_path:
+    jpg_path = UPLOAD_DIR / f"{session_id}.jpg"
+    img.save(jpg_path, "JPEG", quality=85, optimize=True)
+    if raw_path != jpg_path:
         raw_path.unlink(missing_ok=True)
 
-    _SESSIONS[session_id] = {"image_path": str(png_path)}
+    _SESSIONS[session_id] = {"image_path": str(jpg_path)}
     return JSONResponse(
         {
             "session_id": session_id,
-            "image_url": f"/uploads/{png_path.name}",
+            "image_url": f"/uploads/{jpg_path.name}",
             "size": {"width": img.width, "height": img.height},
         }
     )

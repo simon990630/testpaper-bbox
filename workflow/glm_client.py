@@ -77,9 +77,14 @@ def call_layout_parsing(
     image: str,
     *,
     model: str = DEFAULT_OCR_MODEL,
+    language: str | None = None,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> dict[str, Any]:
     """Call GLM-OCR `layout_parsing` (image-only, no prompt) and return raw JSON.
+
+    ``language`` overrides the server default (CHN_ENG). Valid values per the
+    GLM docs: AUTO, ENG, JAP, KOR, FRE, SPA, POR, GER, ITA, RUS, DAN, DUT,
+    MAL, SWE, IND, POL, ROM, TUR, GRE, HUN, THA, VIE, ARA, HIN.
 
     Returns the parsed JSON dict from the platform. Raises RuntimeError on
     non-2xx responses so callers can surface a clear error.
@@ -93,6 +98,8 @@ def call_layout_parsing(
         raise RuntimeError(str(e))
 
     payload = {"model": model, "file": file_field}
+    if language:
+        payload["language_type"] = language
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     try:
         resp = requests.post(get_ocr_api_url(), headers=headers, json=payload, timeout=timeout)
