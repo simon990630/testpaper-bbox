@@ -710,7 +710,7 @@ def _verify_batched_llm(
          f"targets={target_instruction}…")
     res = call_glm(
         [image_path], prompt,
-        thinking=True, temperature=0.2, top_p=0.6, timeout=240,
+        thinking=True, temperature=0.2, top_p=0.6, timeout=360,
     )
     if not res.get("success"):
         _log(f"Step 2 FAILED: {res.get('error')}")
@@ -723,11 +723,37 @@ def _verify_batched_llm(
              f"(head: {content[:200]!r})")
         return []
     if not isinstance(parsed, dict):
-        _log(f"Step 2 FAILED: model output top-level not a JSON object")
-        return []
+        # Some models emit a bare list at the top level — accept it.
+        if isinstance(parsed, list):
+            parsed = {"results": parsed}
+        else:
+            _log(f"Step 2 FAILED: model output top-level not a JSON object "
+                 f"(got {type(parsed).__name__})")
+            return []
     results = parsed.get("results")
+    # Defensive: the model may group results by section, e.g.
+    # {"results": {"Kertas 1": [...], "Kertas 2": [...]}} — flatten values.
+    if isinstance(results, dict):
+        flat: list = []
+        for v in results.values():
+            if isinstance(v, list):
+                flat.extend(v)
+            elif isinstance(v, dict):
+                flat.append(v)
+        _log(f"Step 2 note: 'results' was a dict (likely grouped by section), "
+             f"flattened {len(flat)} entries")
+        results = flat
+    # Some models emit the list under a different key ("questions", "items").
     if not isinstance(results, list):
-        _log(f"Step 2 FAILED: 'results' is not a list")
+        for alt_key in ("questions", "items", "data"):
+            v = parsed.get(alt_key)
+            if isinstance(v, list):
+                _log(f"Step 2 note: 'results' missing, used alt key '{alt_key}'")
+                results = v
+                break
+    if not isinstance(results, list):
+        _log(f"Step 2 FAILED: could not find a list of results in model output "
+             f"(keys={list(parsed.keys())})")
         return []
     _log(f"Step 2 done: model returned {len(results)} question(s)")
     return results
@@ -743,16 +769,38 @@ def _apply_llm_results(llm_results: list[dict]) -> tuple[list[_Question], list[s
     questions: list[_Question] = []
     notes: list[str] = []
     seen_qs: set[int] = set()
+    next_synthetic = 9001  # fallback index for entries the model labelled with non-numeric q
     for r in llm_results:
         if not isinstance(r, dict):
             continue
-        q = r.get("q")
-        if not isinstance(q, int):
-            notes.append(f"Dropped LLM result without integer q: {r!r:.100}")
-            continue
+        q_raw = r.get("q")
+        q: int | None = None
+        if isinstance(q_raw, bool):
+            q = None  # bool is subclass of int; reject explicitly
+        elif isinstance(q_raw, int):
+            q = q_raw
+        elif isinstance(q_raw, str):
+            m = re.match(r"\s*(\d+)", q_raw) or re.search(r"(\d+)", q_raw)
+            if m:
+                q = int(m.group(1))
+        if q is None:
+            # Last-resort: assign a synthetic index so we don't lose the box.
+            # Lets us see the crop and judge whether the model found a real
+            # question the prompt should have encouraged numbering for.
+            q = next_synthetic
+            next_synthetic += 1
+            label = (q_raw if isinstance(q_raw, str) else repr(q_raw))[:40]
+            notes.append(f"Synthetic q={q} for non-numeric label {label!r}")
         if q in seen_qs:
-            notes.append(f"Duplicate q={q} in LLM output, kept first")
-            continue
+            # If model emitted same int twice (e.g. two "1" labels), bump to synthetic
+            orig = q
+            q = next_synthetic
+            next_synthetic += 1
+            notes.append(f"Duplicate q={orig} → synthetic q={q}")
+            label = (q_raw if isinstance(q_raw, str) else "")[:40]
+            if label:
+                notes.append(f"  (label was {label!r})")
+        seen_qs.add(q)
         raw_boxes = r.get("boxes") or []
         clean: list[list[float]] = []
         for b in raw_boxes:
@@ -790,6 +838,7 @@ def run_bbox_pipeline(
     language: str | None = None,
     log: Callable[[str], None] | None = None,
     max_workers: int | None = None,
+    ocr_result: dict | None = None,
 ) -> PipelineResult:
     """Run the OCR -> batched-LLM bbox pipeline.
 
@@ -808,12 +857,15 @@ def run_bbox_pipeline(
     # --- Step 1: OCR (image-only, no prompt) ---------------------------------
     if not Path(image_path).exists():
         raise RuntimeError(f"image not found: {image_path}")
-    _log(f"Step 1 GLM-OCR layout_parsing: reading the layout"
-         f"{f' (language={language})' if language else ''}…")
-    try:
-        ocr_result = call_layout_parsing(image_path, language=language)
-    except Exception as e:
-        raise RuntimeError(f"OCR layout_parsing call failed: {e}")
+    if ocr_result is None:
+        _log(f"Step 1 GLM-OCR layout_parsing: reading the layout"
+             f"{f' (language={language})' if language else ''}…")
+        try:
+            ocr_result = call_layout_parsing(image_path, language=language)
+        except Exception as e:
+            raise RuntimeError(f"OCR layout_parsing call failed: {e}")
+    else:
+        _log("Step 1 GLM-OCR layout_parsing: using pre-computed OCR result")
 
     page = ocr_result["data_info"]["pages"][0]
     W, H = int(page["width"]), int(page["height"])

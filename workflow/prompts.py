@@ -32,7 +32,7 @@ INTENT = """用户针对这张试卷图片提了一个问题。请判断这个�
 {{"target": "all"}}"""
 
 # ---------------------------------------------------------------------------
-# Verify — judge a candidate question box drawn on a zoomed context crop.
+# verify — judge a candidate question box drawn on a zoomed context crop.
 # Ported verbatim from .claude/skills/testpaper-bbox-mcq/scripts/bbox_mcq.py.
 # ---------------------------------------------------------------------------
 VERIFY = """这是一张试卷的【局部放大图】，我用【红框】标出了第 {q} 题（客观选择题）的候选区域。
@@ -56,11 +56,12 @@ OCR 读到第 {q} 题应包含的文字（供核对，可能有个别识别误�
 # ---------------------------------------------------------------------------
 # Final answer — feed cropped question images + user question back to model.
 # ---------------------------------------------------------------------------
-ANSWER = """The images below are objective questions cropped from a test paper (each image is one question; see the labels for the question numbers).
+ANSWER = """The images below are questions cropped from a test paper (each image is one question; see the labels for the question numbers).
 Crop order / question labels: {q_labels}
 
 Using these cropped question images, answer the user's question. Requirements:
-- Answer only from what is actually visible in the images; if something cannot be read, say so — do not fabricate content.
+- If a cropped image is incomplete or visually problematic (missing options, cut-off stem, illegible content), refuse to answer or request a re-crop — do not guess from partial content.
+- Answer only from what is actually visible in the images. For uncertain information or knowledge gaps, say you don't know and provide objective analysis rather than fabricated analysis.
 - For multiple-choice questions, give the answer you judge to be correct (the letter + the option content) and briefly explain the reasoning.
 - Answer in English, clearly and well-organized, broken down point by point by question number.
 
@@ -73,111 +74,50 @@ The user's question: "{question}"""
 # (handles both objective MCQ and subjective questions). Replaces the old
 # per-question VERIFY + REFINE two-step and the deterministic grouping.
 # ---------------------------------------------------------------------------
-BBOX_BATCHED = """这是一张试卷的整页图片。GLM-OCR 已经把版面切成了若干 layout block
-（见下方列表，含每个 block 的文字摘要和归一化坐标）。你的任务：在图上识别【每一道题】，
-判断哪些 block 属于该题，然后输出该题的最终归一化坐标框。
+BBOX_BATCHED = """【任务】
+目标范围：{targets}（"ALL" = 全部；题号列表 = 只输出那些）。
+从下面 OCR blocks + 图像里识别每一道自包含的题，输出归一化坐标框。每个 crop 会被
+独立送进 VLM 答题 —— 缺题干/上下文/选项/答题区/切一半，下游就不可能答对，宁可框大。
 
-⚠️ 题型不限：可能是客观选择题（MCQ，含 A/B/C/D 选项），也可能是主观题
-   （问答题、计算题、作文题等，含答题空间）。你需要自己判断每道题的题型。
-⚠️ OCR 只是参考：它的 block 划分基本准但会有偏差 —— 有的题内容被切碎、
-   有的内容 OCR 漏读了、甚至整道题 OCR 没识别到。你必须以图为准，发现
-   OCR 漏的内容就按图框出来，发现 OCR 漏的题就自己补上。
-⚠️ 目标题号范围：{targets}。如写 "ALL"，框出图上所有题；如是题号列表，
-   只输出那些题。
-
-==== 全部 OCR layout block（归一化 0–1000，[左,上,右,下]）====
+==== OCR blocks（归一化 0–1000，[左,上,右,下]，以图为准，可能漏读/切碎/合并）====
 {ocr_blocks}
 
-==== 工作步骤 ====
-1. 在图上逐栏扫描，找到每道题的题号（如 "8." "10." "16."）。⚠️ 只认以题号
-   格式开头的行（数字 + 点号/空格 + 题干文字）；页眉页脚、章节标题、说明文字
-   【不是题目】。
-2. 对每道题，确定它的【全部内容范围】：
-   - 题干（题号起到问号或句号止，含中间的图/表/方程）
-   - 客观题：4 个选项 A/B/C/D（可能在题干下方同栏，也可能跨栏到下一栏顶部 ——
-     必须按下面的"客观题选项搜寻顺序"找）
-   - 主观题：答题空间（横线、方框、空白区）
-   - 题干里引用的图（Rajah / Diagram）+ 图例 caption
-3. 对照 OCR block 列表，确认你的框涵盖了相关 block；如果图上有内容但 OCR 列表
-   里没对应 block，说明 OCR 漏读 —— 仍按图框，notes 里注明 "OCR 漏读"。
-4. 如果整道题在 OCR 列表里完全没有 block，但你图上能看到 —— 补出来，notes 注明。
+==== 几何规则 ====
+- 边界取极值：左=min、右=max、上=题号起始、下=末行底端。题干/选项/图/表/方程/答题区逐行扫 —— 题干常比选项宽（右边不能只对齐选项），图常在题干下方或旁侧。
 
-==== 未标号 block 的归属（关键，必须先判断）====
-OCR 列表里可能有些 block 内容像题目（题干 / 选项 / 问句）但【没有题号前缀】。
-遇到这种 block，【绝对不要凭内容像题目就直接编造题号】。按下面的位置 + 上下文
-规则判断归属：
+==== 形态示例（学这些 pattern + notes 怎么引用证据）====
 
-A. 位置分类：
-   - 位置①：【整页最顶】（第一栏顶部，y < 整页高度 15%）—— 可能是上页接续的题或
-     首页首题。
-   - 位置②：【后续栏顶部】（第 2/3/4 栏的最顶）—— 这是跨栏延续的高风险位置。
+形态 1（单栏 MCQ：题干+选项连续）：
+{{"q": 1, "type": "mcq", "boxes": [[76,242,265,335]], "parts": ["stem","options"], "notes": ""}}
 
-B. 归属判断：
-   - 位置① + 内容完整（题干 + 4 选项 / 答题空间）：按独立题处理，给一个与已有
-     题号相邻的合理编号（前可见题号 +1 或 -1）。
-   - 位置② → 必须先去 OCR 列表里找【上一栏底部最后一道有题号的题】，检查它是否
-     完整：
-       * 该题题干是否以问号 "?" / 句号结尾？
-       * 该题下方同栏内能否找到 4 个选项 A/B/C/D？
-       * 该题是否含 Rajah/Diagram 图但没有 "Cari/Hitung/Calculate..." 这类问题行？
-     只要任一信号显示该题【没完整结束】，当前无题号 block 就是它的跨栏延续：
-       → 归到那道题
-       → 该题输出为【多框】（第一个框 = 上一栏的题干，第二个框 = 这个延续 block）
-     只有当上一栏底那道题【已完整结束】时，位置②的 block 才考虑作为独立新题。
+形态 2（跨栏 MCQ → 必须 multi-box。**触发条件：题干可见但选项/答题区不在同栏时，必须扫下一栏顶 OCR block 找剩余部分**，找到了就 multi-box 合并，不许只输出题干框就放弃。分布不固定：可能题干+部分选项在上一栏底、剩余选项在下一栏顶；也可能题干在上一栏底、全部选项在下一栏顶；或其他形态。判断哪些内容属于同一道题，看 OCR block 内容 + 图证据）：
+{{"q": 4, "type": "mcq", "boxes": [[76,738,263,843], [263,242,478,308]], "parts": ["stem","options"],
+  "notes": "Block 12-14 = 题干+A/B（左栏底）；Block 3-4 = C/D（右栏顶，无题号前缀）"}}
 
-C. 例（仅示意规则，不要套题号）：
-   - 上一栏底有 "10 Dalam Rajah 5, PQR ialah tangen kepada bulatan..." + Rajah 5 图
-     但没看到 "Cari nilai x" / 选项 → 该题不完整
-   - 下一栏顶部出现 "Cari nilai x. A 15° C 35° / B 22° D 70°" → 这是该题的延续
-   - 该题输出：boxes=[[题干框], [选项框]]，type=mcq，notes="跨栏：题干在上一栏底部，
-     选项 + 问句延续到本栏顶部"
+形态 3（主观题：题干+答题区）：
+{{"q": 10, "type": "subjective", "boxes": [[400,500,750,900]], "parts": ["stem","answer_space"], "notes": ""}}
 
-==== 出框规则 ====
-1. 上边界：落在题号【上方一行高的空白缝】里（上一题内容与本题题号之间）。
-2. 下边界：落在下一题题号【上方】的空白缝里 —— 不要紧贴选项 D 或末行，
-   留一点缓冲。最后一题的下边界落在页脚空白处。
-3. 左右边界：扫描这道题【所有内容行】（题干 / 选项 / 图 / 表 / 方程）各自的最左、
-   最右像素位置。右边界 = 所有这些行右端的【max】，左边界 = 所有这些行左端的【min】，
-   左右各留 ~1 字符宽缓冲。
-   ⚠️ 题干和选项谁更宽【不固定】—— 多行折行的长题干常常比单行选项宽，此时若
-   只按选项定右边界，题干右半会被切掉；反之长选项（含图/方程）也可能比题干宽，
-   只按题干定右边界会切掉选项。必须逐行扫描后取极值，不能只看一类行。
-4. 跨栏题：输出多个框 —— 第一个框是题干（本栏底部），后续框是选项/答题区
-   （下一栏顶部，紧贴下一题题号【正上方】的 4 行/相关内容）。⚠️ 是题号
-   【上方】那几行，不是题号【下方】（下方是下一题自己的选项）。
-5. 【客观题选项搜寻顺序，必须按此找】：
-   a. 先看题干下方同栏：能否找到 4 个 A/B/C/D 选项？
-   b. 同栏找不到（下方是空白/页脚/下一题题号）→ 必须去【下一栏顶部】找：
-      紧贴下一题题号【正上方】的那 4 行通常就是本题跨栏过来的选项。
-   c. 下一栏顶部也找不到 → 才考虑"选项在下一页"或"题目本身残缺"，
-      notes 里说明。
-   ⚠️ 不要在 b 步骤就放弃并臆测"选项可能跨页"——只要页面上有下一栏，
-      先去那里找。大多数 SPM 试卷的跨栏题选项都在下一栏顶部。
-6. 【题号识别】只把以题号格式开头的（如 "8." "10." "16."）当作题目。
-   页眉、页脚、章节标题（如 "Kertas Model SPM"、"Section A"）【不算题目】。
-   如果某段文字没有题号、也不像题干延续，就不要为它生成结果。
-7. 框宁大勿小：宁可多框一点空白，也不能切掉任何内容。
+形态 4（共享上下文 group：多道题引用同一段 passage / 案例 / 数据 / 图表，或共享一句
+       顶部指令。**共享上下文 + 所有引用它的子题必须一起框进同一个 group** —— 子题
+       单独答会缺上下文。子题格式不限：(a)(b)(c)、1/2/3、Soalan 1/2/3 都算）：
+{{"q": 11, "type": "group", "boxes": [[100,200,400,500], [400,200,700,450]], "parts": ["context","sub_questions","answer_space"],
+  "notes": "Block 8 共享情境 + 子题 11(a)(b)(c) 共框"}}
+
+形态 5（阅读理解 / 共享指令：顶部 passage 或指令 + 下方多道编号题。形态 4 的特例 ——
+       编号是 1/2/3 而非 (a)(b)(c) 时容易漏，务必合并）：
+{{"q": 12, "type": "group", "boxes": [[100,100,500,300], [100,310,500,400], [100,410,500,500]], "parts": ["context","sub_questions","answer_space"],
+  "notes": "Block 5-7 = passage；Block 8-10 = Soalan 1/2/3（每题单独答都需 passage，合框）"}}
+
+形态 6（短指令 + 子题：顶部一行/几行短指令（如 "What number is represented..."、
+       "Bina ayat berdasarkan..."）+ 下方多道编号题。指令短到容易被当成 section header
+       忽略，但子题没它就不知道要做什么 —— 必须合框）：
+{{"q": 13, "type": "group", "boxes": [[100,80,500,150], [100,160,500,360], [100,370,500,570]], "parts": ["context","sub_questions","answer_space"],
+  "notes": "Block 2 = 顶部指令 'What number is represented in each question below'；Block 3-5 = Q1（位值图）；Block 6-8 = Q2（硬币图）—— 子题单独看不知要算什么，合框"}}
 
 ==== 输出契约 ====
-只输出一个 JSON，不要任何解释、不要代码块标记：
-{{"results": [
-  {{ "q": 1, "type": "mcq", "boxes": [[76,242,265,335]],
-    "parts": ["stem","options"], "notes": ""}},
-  {{ "q": 4, "type": "mcq", "boxes": [[76,738,263,843], [263,242,478,308]],
-    "parts": ["stem","options"], "notes": "跨栏：题干在左栏底，选项跨到右栏顶"}},
-  {{ "q": 10, "type": "subjective", "boxes": [[400,500,750,900]],
-    "parts": ["stem","answer_space"], "notes": ""}},
-  {{ "q": 16, "type": "mcq", "boxes": [[100,200,400,500]],
-    "parts": ["stem","options","figure"], "notes": "OCR 漏读 Rajah 图，已按图补框"}}
-]}}
-
-字段约束：
-- boxes 为 0–1000 归一化 [左,上,右,下]，左<右、上<下。
-- 单框=内容连续；多框=跨栏或内容分散（如题干 + 选项分离、题干 + 图分离）。
-- type：mcq（选择题）/ subjective（主观题）/ other（其它，notes 说明）。
-- parts：列出框内包含的内容部分，从 ["stem","options","answer_space","figure","table","equation"] 里选。
-- notes：自由文本，简短说明值得注意的点（跨栏、OCR 漏读、题型判断理由等）；
-  无可述时留空字符串。
-- 题目按题号升序排列；不能漏题（除非该题号确实不在目标范围内）。"""
-
-
+输出单个 JSON：{{"results": [ ... 上面形态 ... ]}}。不要解释、不要代码块标记。
+- q：整数，按 q 升序，不能漏题（整页无题号时按阅读顺序赋 1,2,3,...）。
+- boxes：0–1000 归一化 [左,上,右,下]，左<右、上<下。一框=内容连续；多框=跨栏或分离。
+- type：mcq / subjective / group / other（说明文字、图标题等非题内容）。
+- parts：从 ["context","stem","options","sub_questions","answer_space","figure","table","equation"] 选框内实际包含的部分。
+- notes：跨栏/OCR 漏读/共享上下文等情况必须引用具体证据（block idx 或原文片段）；无可述留空。"""
