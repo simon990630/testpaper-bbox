@@ -15,7 +15,7 @@ from workflow.glm_client import call_layout_parsing  # noqa: E402
 from workflow.pipeline import run_bbox_pipeline  # noqa: E402
 
 SRC = ROOT / "testpaper_data" / "Structured & Essay Question Samples"
-OUT_DIR = ROOT / "runs_structured"
+OUT_DIR = ROOT / "runs_structured_v2"
 LANGUAGE = "MAL"
 
 

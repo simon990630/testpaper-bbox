@@ -175,8 +175,7 @@ def _run_ask(session_id: str, question: str, emit) -> None:
     ask_id = uuid.uuid4().hex[:6]
 
     crops_payload: list[dict] = []
-    crop_paths_for_answer: list[str] = []
-    q_labels: list[str] = []
+    crop_groups: list[tuple[str, list[str]]] = []
 
     for qr in pipeline.questions:
         if not qr.boxes:
@@ -190,9 +189,10 @@ def _run_ask(session_id: str, question: str, emit) -> None:
             continue
 
         images = []
+        group_paths: list[str] = []
         for part_idx, item in enumerate(saved):
             url = f"/crops/{session_id}/{item['filename']}"
-            crop_paths_for_answer.append(item["path"])
+            group_paths.append(item["path"])
             role = _part_role(qr, part_idx, len(saved))
             images.append(
                 {
@@ -204,18 +204,21 @@ def _run_ask(session_id: str, question: str, emit) -> None:
                     "role": role,
                 }
             )
-            q_labels.append(f"Q{qr.q}" + (f" ({role})" if role else ""))
         crops_payload.append(
             {"q": qr.q, "type": qr.type, "reason": qr.reason, "error": None, "images": images}
         )
+        # All crops for this question go to ONE parallel call (handles cross-column
+        # questions: both halves seen together so the model can answer).
+        crop_groups.append((f"Q{qr.q}", group_paths))
 
     # Push crops to the client BEFORE the slow answer call.
     emit({"type": "crops", "crops": crops_payload})
 
     # 3) answer using the crops.
-    if crop_paths_for_answer:
-        _log(f"Answering from {len(crop_paths_for_answer)} crop image(s) (may take 30–90 seconds)…")
-        ans = answer_with_crops(crop_paths_for_answer, question, q_labels, log=_log)
+    if crop_groups:
+        total_crops = sum(len(p) for _, p in crop_groups)
+        _log(f"Answering from {len(crop_groups)} question(s) / {total_crops} crop(s) (parallel, may take 30–90s)…")
+        ans = answer_with_crops(crop_groups, question, log=_log)
         if ans.get("success"):
             emit({"type": "answer", "answer": ans.get("content", ""), "thinking": ans.get("thinking")})
         else:

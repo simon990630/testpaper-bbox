@@ -1,36 +1,32 @@
 """The testpaper-bbox workflow backend.
 
-Implements the three-stage bbox-mcq algorithm (ported from
-``.claude/skills/testpaper-bbox-mcq/scripts/bbox_mcq.py``):
+Three-stage bbox pipeline (semantics → visual geometry → fallback):
 
-    Step 1  GLM-OCR ``layout_parsing``  image-only, NO prompt -> layout blocks
-            + deterministic geometry    -> candidate box(es) per question
-    Step 2  glm-5v-turbo VERIFY         drawn box on a zoomed context crop
-                                       -> is it complete? what's cut off / extra?
-    Step 3  OCR REFINE                  resolve the verdict back onto real
-                                       OCR blocks; final box = union of blocks.
+    Stage 0  GLM-OCR ``layout_parsing``  image-only → layout blocks.
+    Call 1   glm-5v-turbo GROUP_BLOCKS   whole page + OCR blocks → per-question
+                                         block-index groups (no coordinates).
+    Call 2   glm-5v-turbo EMIT_BOXES     whole page + grouped blocks → final
+                                         0–1000 boxes, visually verified.
+    Fallback deterministic geometry      ``_blocks_to_boxes`` used per-question
+                                         when Call 2 omits a question or fails.
 
 Coordinates: pipeline always emits ``boxes`` in 0–1000 normalized space so the
 existing :func:`workflow.crop.crop_boxes` keeps working unchanged.
 
-Public entry points (preserved for the FastAPI layer):
+Public entry points:
 
     * :func:`run_bbox_pipeline` — bbox-only; returns a :class:`PipelineResult`.
-    * :func:`answer_with_crops` — final answer step; unchanged.
-    * :func:`parse_intent` / :func:`resolve_targets` — intent handling.
+    * :func:`answer_with_crops` — final answer step; one parallel glm-5v-turbo call per crop.
+    * :func:`parse_intent` — fast, model-free intent parse.
 """
 
 from __future__ import annotations
 
-import os
 import re
-import tempfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
-
-from PIL import Image, ImageDraw
 
 from . import prompts
 from .glm_client import call_glm, call_layout_parsing
@@ -84,11 +80,9 @@ ALL = "all"
 # ---------------------------------------------------------------------------
 
 ANCHOR_RE = re.compile(r"^\s*(\d{1,2})(?:\s*[.\uff0e]\s*|\s+)\S")
-OPTION_LABEL_RE = re.compile(r"^\s*[ABCD][\s.．、]")
 COL_GAP_FRAC = 0.08
 WIDE_FRAC = 0.35
 GAP_FRAC = 0.10
-NUDGE_FRAC = 0.025  # edge expansion when a cut-off piece has no matching OCR block
 
 
 # ---------------------------------------------------------------------------
@@ -183,19 +177,6 @@ def _anchor_num(content: str):
     return int(m.group(1)) if m else None
 
 
-def _has_options(text: str) -> bool:
-    return len(re.findall(r"(?:^|\n|\s)([ABCD])[\s.．、]", text or "")) >= 2
-
-
-def _is_noise(e: Elem, H: int) -> bool:
-    c = (e.content or "").strip()
-    if re.fullmatch(r"\d{1,4}", c):
-        return True
-    if e.label == "image" and not c and e.box[1] > 0.90 * H:
-        return True
-    return False
-
-
 def _cluster_1d(vals, gap):
     vals = sorted(vals)
     out = [[vals[0]]]
@@ -231,72 +212,27 @@ def _assign_columns(elems: list[Elem], margins: list[float]) -> list[list[Elem]]
     return cols
 
 
-def _next_anchor_pos(col, start):
-    for j in range(start + 1, len(col)):
-        if _anchor_num(col[j].content) is not None:
-            return j
-    return len(col)
-
-
 # ---------------------------------------------------------------------------
-# Step 1 — group blocks into candidate question boxes (deterministic)
+# OCR anchors — column detection + question-number anchors + phantom filter.
+# Used by ``_available_from_ocr`` for intent-resolution fallback enumeration.
 # ---------------------------------------------------------------------------
 
 
 class _Question:
-    """Internal per-question candidate, refined in Step 3."""
+    """Internal per-question candidate.
 
-    def __init__(self, q: int, groups: list[list[Elem]], reason: str = ""):
+    Carries LLM-grouped block refs (resolved in ``_apply_llm_results``) and the
+    final normalized boxes/type/reason emitted by Stage 2 geometry.
+    """
+
+    def __init__(self, q: int, groups: list[list[Elem]] | None = None, reason: str = ""):
         self.q = q
-        self.groups = groups
+        self.groups = groups or []
         self.reason = reason
-        self.verify: dict | None = None
-        self.refined = False
-        self._nudges: dict[str, float] | None = None
-        # Batched-LLM verdict (new Step 2). When set, overrides groups-based
-        # box/type/reason emission. Boxes are 0-1000 normalized.
+        # LLM verdict (Stage 1 output). Boxes are 0-1000 normalized.
         self.final_boxes_norm: list[list[float]] | None = None
         self.final_type: str | None = None
         self.final_reason: str | None = None
-
-    def boxes_px(self):
-        return [_union([e.box for e in g]) for g in self.groups if g]
-
-
-def _group_question(cols, ci, pi, H) -> _Question:
-    """Group an OBJECTIVE (MCQ) question: stem + options in a compact column span."""
-    col = cols[ci]
-    anchor = col[pi]
-    end = _next_anchor_pos(col, pi)
-    gap_cut = 0.14 * H
-    span = [anchor]
-    prev_bottom = anchor.box[3]
-    for e in col[pi + 1:end]:
-        if _is_noise(e, H):
-            continue
-        if e.box[1] - prev_bottom > gap_cut:
-            break
-        span.append(e)
-        prev_bottom = max(prev_bottom, e.box[3])
-
-    inline_opts = any(_has_options(e.content) for e in span)
-    q = _anchor_num(anchor.content)
-    if not inline_opts and ci + 1 < len(cols):
-        # No A/B/C/D found below the stem in this column -> options wrapped
-        # to top of next column. span may be just the anchor (short stem) or
-        # anchor + figure + caption (e.g. "Rajah 5" geometry questions), so
-        # group[0] is the whole span, not just the anchor.
-        nxt = cols[ci + 1]
-        first = _next_anchor_pos(nxt, -1)
-        above = [e for e in nxt[:first] if not _is_noise(e, H)]
-        cand = [e for e in above if _has_options(e.content)] or \
-               [e for e in above if OPTION_LABEL_RE.match(e.content)]
-        if cand:
-            opt_block = cand[-1]
-            return _Question(q, [span, [opt_block]],
-                             reason="Cross-column: stem at bottom of this column, options wrapped to top of next column")
-
-    return _Question(q, [span])
 
 
 def _filter_phantom_anchors(
@@ -348,8 +284,7 @@ def _detect_anchors(ocr_result: dict, *, log: Callable[[str], None] | None = Non
     ``anchors`` is the cleaned ``(n, ci, pi)`` list, sorted by question number.
 
     Memoized on the OCR dict so multiple callers in one pipeline run (e.g.
-    ``_available_from_ocr`` then ``_build_questions``) don't re-log the same
-    phantom notes.
+    ``_available_from_ocr``) don't re-log the same phantom notes.
     """
     cached = ocr_result.get("_bbox_anchors_cache")
     if cached is not None:
@@ -372,71 +307,6 @@ def _detect_anchors(ocr_result: dict, *, log: Callable[[str], None] | None = Non
     out = (W, H, elems, margins, cols, anchors, phantom_notes)
     ocr_result["_bbox_anchors_cache"] = out
     return out
-
-
-def _build_questions(ocr_result: dict, targets, *, log: Callable[[str], None] | None = None):
-    """Map raw OCR JSON -> (W, H, elems, margins, available, [_Question, ...], phantom_notes)."""
-    W, H, elems, margins, cols, anchors, phantom_notes = _detect_anchors(ocr_result, log=log)
-    available = [n for n, _, _ in anchors]
-    index = {n: (ci, pi) for n, ci, pi in anchors}
-
-    want = targets if targets else available
-    questions = []
-    for q in want:
-        if q not in index:
-            questions.append(_Question(q, []))
-            continue
-        ci, pi = index[q]
-        questions.append(_group_question(cols, ci, pi, H))
-    return W, H, elems, margins, available, questions, phantom_notes
-
-
-# ---------------------------------------------------------------------------
-# Step 2 — verify each candidate with glm-5v-turbo on a zoomed overlay
-# ---------------------------------------------------------------------------
-
-
-def _context_overlay(image_path, boxes, save_path, W, H):
-    """Crop a zoomed region = union(boxes) + margin, draw the box(es) inside it."""
-    img = Image.open(image_path).convert("RGB")
-    u = _union(boxes)
-    mh = max(0.10 * H, 70)
-    mw = max(0.06 * W, 70)
-    ox, oy = max(0, u[0] - mw), max(0, u[1] - mh)
-    ex, ey = min(W, u[2] + mw), min(H, u[3] + mh)
-    ctx = img.crop((round(ox), round(oy), round(ex), round(ey)))
-    d = ImageDraw.Draw(ctx)
-    for b in boxes:
-        d.rectangle([round(b[0] - ox), round(b[1] - oy), round(b[2] - ox), round(b[3] - oy)],
-                    outline=(230, 30, 30), width=4)
-    ctx.save(save_path)
-
-
-def _verify_question(image_path, ques: _Question, W, H) -> dict:
-    if not ques.groups:
-        return {}
-    expected = "\n".join(f"- {e.content.strip()[:120]}"
-                         for g in ques.groups for e in g if e.content.strip())
-    tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
-    tmp.close()
-    _context_overlay(image_path, ques.boxes_px(), tmp.name, W, H)
-    prompt = prompts.VERIFY.format(q=ques.q, expected=expected or "（无）")
-    res = call_glm([tmp.name], prompt, thinking=True, temperature=0.2, top_p=0.6, timeout=120)
-    try:
-        os.unlink(tmp.name)
-    except OSError:
-        pass
-    if not res.get("success"):
-        return {"error": res.get("error"), "complete": None}
-    try:
-        return extract_json(res["content"]) or {"complete": None, "raw": res["content"][:200]}
-    except ValueError:
-        return {"complete": None, "raw": res["content"][:200]}
-
-
-# ---------------------------------------------------------------------------
-# Step 3 — refine candidate boxes from OCR data using the verdict
-# ---------------------------------------------------------------------------
 
 
 def _norm_text(s: str) -> str:
@@ -463,149 +333,124 @@ def _match_block(text, elems) -> Elem | None:
     return best if best_score >= 0.5 else None
 
 
-def _refine_question(ques: _Question, verdict: dict, all_elems, W, H):
-    if not verdict or verdict.get("complete") is True or not ques.groups:
-        return
-    members = {id(e): e for g in ques.groups for e in g}
-    nudges = {"top": 0.0, "bottom": 0.0, "left": 0.0, "right": 0.0}
-    added, removed, nudged = [], [], []
-
-    for item in (verdict.get("cut_off") or []):
-        text = item.get("text", "")
-        edge = (item.get("edge") or "").lower()
-        blk = _match_block(text, [e for e in all_elems if id(e) not in members])
-        if blk is not None:
-            gi = min(range(len(ques.groups)),
-                     key=lambda i: abs(_cx(_union([e.box for e in ques.groups[i]])) - _cx(blk.box)))
-            ques.groups[gi].append(blk)
-            members[id(blk)] = blk
-            added.append(text[:40])
-        elif edge in nudges:
-            nudges[edge] = NUDGE_FRAC * (H if edge in ("top", "bottom") else W)
-            nudged.append(f"{edge}:{text[:30]}")
-
-    for item in (verdict.get("extra") or []):
-        blk = _match_block(item.get("text", ""), list(members.values()))
-        if blk is not None and _anchor_num(blk.content) is None:  # never drop the anchor
-            for g in ques.groups:
-                if blk in g and len(g) > 1:
-                    g.remove(blk)
-                    members.pop(id(blk), None)
-                    removed.append(item.get("text", "")[:40])
-                    break
-
-    ques.refined = bool(added or removed or nudged)
-    ques._nudges = nudges
+def _snippet_matches(content: str, snippet: str) -> bool:
+    """True if ``snippet`` plausibly came from ``content`` (audit for block idx)."""
+    if not snippet:
+        return True
+    c = _norm_text(content)
+    s = _norm_text(snippet)
+    if not s:
+        return True
+    if s in c:
+        return True
+    # Token-overlap fallback (short snippets / OCR noise).
+    cs = set(re.findall(r"[0-9a-z\u4e00-\u9fff]+", content.lower()))
+    ss = set(re.findall(r"[0-9a-z\u4e00-\u9fff]+", snippet.lower()))
+    return bool(ss) and len(ss & cs) / len(ss) >= 0.6
 
 
-def _final_boxes_px(ques: _Question, W, H) -> list[list[float]]:
-    boxes = ques.boxes_px()
-    nud = ques._nudges
-    if nud and len(boxes) == 1:
-        b = boxes[0]
-        boxes = [[b[0] - nud["left"], b[1] - nud["top"],
-                  b[2] + nud["right"], b[3] + nud["bottom"]]]
-    out = []
-    for b in boxes:
-        out.append([max(0, b[0]), max(0, b[1]), min(W, b[2]), min(H, b[3])])
-    return out
+def _y_overlap_norm(a: list[float], b: list[float]) -> float:
+    """Fraction of vertical overlap between two 0–1000 normalized boxes."""
+    overlap = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    span = max(a[3], b[3]) - min(a[1], b[1])
+    return overlap / span if span > 0 else 0.0
 
 
-# ---------------------------------------------------------------------------
-# Enumerate (deterministic from OCR anchors — replaces the model ENUMERATE call)
-# ---------------------------------------------------------------------------
+def _blocks_to_boxes(
+    block_refs: list,
+    all_elems: list[Elem],
+    W: int,
+    H: int,
+    q: int | None = None,
+) -> tuple[list[list[float]], list[Elem], list[str]]:
+    """Stage 2 geometry: resolve block refs to normalized boxes + resolved elems.
 
+    Each ref is ``{"idx": int, "snippet": str}``; bare ints are accepted as a
+    fallback. Returns ``(boxes, resolved_elems, audit_notes)``; boxes are
+    0–1000 normalized, one per occupied column (cross-column → multi-box).
 
-def enumerate_questions(image_path: str, *, log: Callable[[str], None] | None = None) -> list[int]:
-    """List objective-question numbers via OCR anchors (no model call)."""
-    _log = log or (lambda _m: None)
-    _log("Calling GLM-OCR to read the layout…")
-    ocr_result = call_layout_parsing(image_path)
-    page = ocr_result["data_info"]["pages"][0]
-    W, H = int(page["width"]), int(page["height"])
-    elems = [Elem(e, W, H) for e in ocr_result["layout_details"][0]]
-    nums = sorted({n for n in (_anchor_num(e.content) for e in elems)
-                   if n is not None and 1 <= n <= 60})
-    _log(f"OCR enumerated question numbers: {nums}")
-    return nums
+    The snippet audit guards against model index miscounts: if the snippet
+    fuzzy-matches a different block than the named idx, the matched block wins.
+    """
+    notes: list[str] = []
+    qtag = f"Q{q}: " if q is not None else ""
 
+    # --- Resolve each ref to an Elem (snippet audit guards idx miscounts).
+    resolved: list[Elem] = []
+    for ref in block_refs:
+        idx: int | None = None
+        snippet = ""
+        if isinstance(ref, dict):
+            raw_idx = ref.get("idx")
+            if isinstance(raw_idx, bool):
+                raw_idx = None
+            if isinstance(raw_idx, int):
+                idx = raw_idx
+            elif isinstance(raw_idx, str) and raw_idx.strip().lstrip("-").isdigit():
+                idx = int(raw_idx)
+            snippet = (ref.get("snippet") or "").strip()
+        elif isinstance(ref, int) and not isinstance(ref, bool):
+            idx = ref
 
-def resolve_targets(
-    image_path: str,
-    question: str,
-    *,
-    log: Callable[[str], None] | None = None,
-) -> list[int]:
-    """Turn a user question into a concrete list of target question numbers."""
-    _log = log or (lambda _m: None)
-    kind, nums = parse_intent(question)
-    if kind == "list" and nums:
-        _log(f"Intent (rules): questions {nums}")
-        return nums
-    if kind == ALL:
-        _log("Intent (rules): whole paper → enumerate all objective questions")
-        return enumerate_questions(image_path, log=_log)
+        cand = all_elems[idx] if idx is not None and 0 <= idx < len(all_elems) else None
+        elem: Elem | None = None
+        if cand is not None and (not snippet or _snippet_matches(cand.content, snippet)):
+            elem = cand
+        elif snippet:
+            m = _match_block(snippet, all_elems)
+            if m is not None:
+                if cand is not None and m is not cand:
+                    notes.append(f"{qtag}idx {idx} snippet mismatch → matched "
+                                 f"block content {m.content[:30]!r}")
+                elem = m
+            elif cand is not None:
+                notes.append(f"{qtag}idx {idx} snippet {snippet[:20]!r} unmatched, trusting idx")
+                elem = cand
+            else:
+                notes.append(f"{qtag}snippet {snippet[:20]!r} not found in OCR blocks")
+        elif cand is not None:
+            elem = cand
+        else:
+            notes.append(f"{qtag}block ref has no usable idx/snippet: {ref!r}")
 
-    # unknown -> ask the model to map the free-form question to targets.
-    _log("Intent (model): determining which questions are involved…")
-    res = call_glm([image_path], prompts.INTENT.format(question=question), thinking=False)
-    if not res.get("success"):
-        _log(f"Intent model call failed, falling back to full enumeration: {res.get('error')}")
-        return enumerate_questions(image_path, log=_log)
-    try:
-        obj = extract_json(res["content"])
-        target = obj.get("target")
-    except ValueError:
-        target = None
-    if isinstance(target, list) and target:
-        cleaned = [int(x) for x in target if str(x).strip().lstrip("-").isdigit()]
-        if cleaned:
-            _log(f"Intent (model): questions {cleaned}")
-            return cleaned
-    _log("Intent (model): judged as whole paper → enumerate")
-    return enumerate_questions(image_path, log=_log)
+        if elem is not None and elem not in resolved:
+            resolved.append(elem)
 
+    if not resolved:
+        return [], [], notes
 
-# ---------------------------------------------------------------------------
-# Orchestrator
-# ---------------------------------------------------------------------------
+    # --- Assign resolved blocks to page columns; one box per occupied column.
+    margins = _detect_column_margins(resolved, W, H)
+    cols = _assign_columns(resolved, margins)
+    col_boxes: list[tuple[list[Elem], list[float]]] = [
+        (c, _to_norm(_union([e.box for e in c]), W, H)) for c in cols if c
+    ]
 
+    # --- Singleton-figure guard: a lone figure/table column is likely a wide
+    # figure split off by column detection — fold into the y-nearest column.
+    if len(col_boxes) > 1:
+        fig_labels = {"image", "figure", "table"}
+        for i, (c, b) in enumerate(col_boxes):
+            if len(c) != 1 or c[0].label not in fig_labels:
+                continue
+            best_j, best_ov = None, 0.0
+            for j, (oc, ob) in enumerate(col_boxes):
+                if j == i or not oc:
+                    continue
+                ov = _y_overlap_norm(b, ob)
+                if ov > best_ov:
+                    best_ov, best_j = ov, j
+            if best_j is not None and best_ov > 0.0:
+                merged_elems = col_boxes[best_j][0] + c
+                col_boxes[best_j] = (
+                    merged_elems,
+                    _to_norm(_union([e.box for e in merged_elems]), W, H),
+                )
+                col_boxes[i] = ([], [])
+                notes.append(f"{qtag}merged singleton figure block into adjacent column")
+        col_boxes = [(c, b) for c, b in col_boxes if c]
 
-def _resolve_targets_with_ocr(
-    image_path: str,
-    question: str,
-    ocr_result: dict,
-    *,
-    log: Callable[[str], None] | None = None,
-) -> list[int]:
-    """Same as resolve_targets, but reuse an already-fetched OCR result for the
-    ALL path (avoids a second layout_parsing call when intent is ambiguous)."""
-    _log = log or (lambda _m: None)
-    kind, nums = parse_intent(question)
-    if kind == "list" and nums:
-        _log(f"Intent (rules): questions {nums}")
-        return nums
-    if kind == ALL:
-        _log("Intent (rules): whole paper → enumerate via OCR anchors")
-        return _available_from_ocr(ocr_result, log=_log)
-
-    _log("Intent (model): determining which questions are involved…")
-    res = call_glm([image_path], prompts.INTENT.format(question=question), thinking=False)
-    if not res.get("success"):
-        _log(f"Intent model call failed, falling back to OCR-anchor enumeration: {res.get('error')}")
-        return _available_from_ocr(ocr_result, log=_log)
-    try:
-        obj = extract_json(res["content"])
-        target = obj.get("target")
-    except ValueError:
-        target = None
-    if isinstance(target, list) and target:
-        cleaned = [int(x) for x in target if str(x).strip().lstrip("-").isdigit()]
-        if cleaned:
-            _log(f"Intent (model): questions {cleaned}")
-            return cleaned
-    _log("Intent (model): judged as whole paper → OCR-anchor enumeration")
-    return _available_from_ocr(ocr_result, log=_log)
+    return [b for _, b in col_boxes], resolved, notes
 
 
 def _available_from_ocr(ocr_result: dict, *, log: Callable[[str], None] | None = None) -> list[int]:
@@ -617,9 +462,9 @@ def _available_from_ocr(ocr_result: dict, *, log: Callable[[str], None] | None =
 
 
 # ---------------------------------------------------------------------------
-# Step 2 — batched LLM verify: glm-5v-turbo sees the whole page + all OCR
-# blocks and emits final per-question normalized boxes in one call.
-# Replaces the old per-question VERIFY + REFINE two-step.
+# Call 1 — one glm-5v-turbo call over the whole page + OCR blocks emits
+# per-question block-index groups (GROUP_BLOCKS prompt). Call 2
+# (_emit_boxes_llm / EMIT_BOXES) visually verifies and emits normalized boxes.
 # ---------------------------------------------------------------------------
 
 
@@ -692,34 +537,34 @@ def _resolve_target_instruction(
     return "ALL", _available_from_ocr(ocr_result, log=_log)
 
 
-def _verify_batched_llm(
+def _group_blocks_llm(
     image_path: str,
     ocr_result: dict,
     target_instruction: str,
     *,
     log: Callable[[str], None] | None = None,
 ) -> list[dict]:
-    """One glm-5v-turbo call over the whole page. Returns parsed `results` list."""
+    """Stage 1: one glm-5v-turbo call over the whole page. Returns parsed `results` list."""
     _log = log or (lambda _m: None)
     blocks_text = _format_ocr_blocks_for_prompt(ocr_result)
     n_blocks = ocr_result["layout_details"][0].__len__()
-    prompt = prompts.BBOX_BATCHED.format(
+    prompt = prompts.GROUP_BLOCKS.format(
         ocr_blocks=blocks_text, targets=target_instruction
     )
-    _log(f"Step 2 glm-5v-turbo batched verify: {n_blocks} OCR blocks, "
+    _log(f"Stage 1 glm-5v-turbo block-grouping: {n_blocks} OCR blocks, "
          f"targets={target_instruction}…")
     res = call_glm(
         [image_path], prompt,
         thinking=True, temperature=0.2, top_p=0.6, timeout=360,
     )
     if not res.get("success"):
-        _log(f"Step 2 FAILED: {res.get('error')}")
+        _log(f"Stage 1 FAILED: {res.get('error')}")
         return []
     content = res.get("content") or ""
     try:
         parsed = extract_json(content)
     except ValueError:
-        _log(f"Step 2 FAILED: could not parse JSON from model output "
+        _log(f"Stage 1 FAILED: could not parse JSON from model output "
              f"(head: {content[:200]!r})")
         return []
     if not isinstance(parsed, dict):
@@ -727,7 +572,7 @@ def _verify_batched_llm(
         if isinstance(parsed, list):
             parsed = {"results": parsed}
         else:
-            _log(f"Step 2 FAILED: model output top-level not a JSON object "
+            _log(f"Stage 1 FAILED: model output top-level not a JSON object "
                  f"(got {type(parsed).__name__})")
             return []
     results = parsed.get("results")
@@ -740,43 +585,100 @@ def _verify_batched_llm(
                 flat.extend(v)
             elif isinstance(v, dict):
                 flat.append(v)
-        _log(f"Step 2 note: 'results' was a dict (likely grouped by section), "
+        _log(f"Stage 1 note: 'results' was a dict (likely grouped by section), "
              f"flattened {len(flat)} entries")
         results = flat
-    # Some models emit the list under a different key ("questions", "items").
+    # Some models emit the list under a different key ("questions", "items",
+    # or Chinese "结果" — glm occasionally flips to Chinese keys).
     if not isinstance(results, list):
-        for alt_key in ("questions", "items", "data"):
+        for alt_key in ("questions", "items", "data", "结果", "题目"):
             v = parsed.get(alt_key)
             if isinstance(v, list):
-                _log(f"Step 2 note: 'results' missing, used alt key '{alt_key}'")
+                _log(f"Stage 1 note: 'results' missing, used alt key '{alt_key}'")
                 results = v
                 break
     if not isinstance(results, list):
-        _log(f"Step 2 FAILED: could not find a list of results in model output "
-             f"(keys={list(parsed.keys())})")
+        # The model may emit a single question object at the top level
+        # instead of {"results": [...]}.
+        if isinstance(parsed, dict) and "blocks" in parsed:
+            _log("Stage 1 note: model emitted a bare question object, wrapped as list")
+            results = [parsed]
+    if not isinstance(results, list):
+        _log(f"Stage 1 FAILED: could not find a list of results in model output "
+             f"(keys={list(parsed.keys()) if isinstance(parsed, dict) else type(parsed).__name__})")
         return []
-    _log(f"Step 2 done: model returned {len(results)} question(s)")
+    _log(f"Stage 1 done: model returned {len(results)} question(s)")
     return results
 
 
-def _apply_llm_results(llm_results: list[dict]) -> tuple[list[_Question], list[str]]:
-    """Convert LLM verdict list to internal _Question objects (sorted by q).
+def _format_grouped_blocks(grouped: list[dict], ocr_result: dict) -> str:
+    """Render Call 1 output for the Call 2 prompt.
 
-    Returns (questions, notes). Notes captures validation drops (invalid coords,
-    missing fields). Each _Question has final_boxes_norm / final_type /
-    final_reason set; groups stays empty (the LLM owns the geometry now).
+    Each question is listed with its block indices, a short content snippet,
+    and the block's 0–1000 bbox — giving the model a starting point to locate
+    each block on the page before visually verifying and adjusting the box.
     """
-    questions: list[_Question] = []
+    page = ocr_result["data_info"]["pages"][0]
+    W, H = int(page["width"]), int(page["height"])
+    all_blocks = ocr_result["layout_details"][0]
+
+    lines: list[str] = []
+    for g in grouped:
+        if not isinstance(g, dict):
+            continue
+        q = g.get("q", "?")
+        qtype = g.get("type", "?")
+        parts = g.get("parts") or []
+        parts_str = ",".join(parts) if parts else "-"
+        lines.append(f"Q{q} (type={qtype}, parts=[{parts_str}]):")
+        for ref in (g.get("blocks") or []):
+            idx = ref.get("idx") if isinstance(ref, dict) else ref
+            if isinstance(idx, bool) or not isinstance(idx, int):
+                continue
+            if not (0 <= idx < len(all_blocks)):
+                continue
+            e = Elem(all_blocks[idx], W, H)
+            bbox = [
+                round(e.box[0] / W * 1000),
+                round(e.box[1] / H * 1000),
+                round(e.box[2] / W * 1000),
+                round(e.box[3] / H * 1000),
+            ]
+            content = (e.content or "").strip().replace("\n", " ")
+            if len(content) > 40:
+                content = content[:40] + "…"
+            lines.append(
+                f"  [{idx}] {e.label}: {content or '(empty)'} bbox={bbox}"
+            )
+        gnotes = (g.get("notes") or "").strip()
+        if gnotes:
+            lines.append(f"  notes: {gnotes}")
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
+def _normalize_llm_results(
+    raw_results: list[dict],
+) -> tuple[list[dict], list[str]]:
+    """Parse + dedup q values so every entry has a stable int ``q``.
+
+    Returns ``(normalized, notes)``. ``normalized`` is a list of shallow-copied
+    dicts with ``q`` overwritten to the stable int. Synthetic ids (9001+) are
+    assigned for non-numeric labels and duplicates so no group is silently
+    dropped. Both Call 2 and ``_apply_llm_results`` consume this stable form.
+    """
     notes: list[str] = []
+    normalized: list[dict] = []
     seen_qs: set[int] = set()
-    next_synthetic = 9001  # fallback index for entries the model labelled with non-numeric q
-    for r in llm_results:
+    next_synthetic = 9001
+    for r in raw_results:
         if not isinstance(r, dict):
             continue
+        r = dict(r)
         q_raw = r.get("q")
         q: int | None = None
         if isinstance(q_raw, bool):
-            q = None  # bool is subclass of int; reject explicitly
+            q = None
         elif isinstance(q_raw, int):
             q = q_raw
         elif isinstance(q_raw, str):
@@ -784,49 +686,168 @@ def _apply_llm_results(llm_results: list[dict]) -> tuple[list[_Question], list[s
             if m:
                 q = int(m.group(1))
         if q is None:
-            # Last-resort: assign a synthetic index so we don't lose the box.
-            # Lets us see the crop and judge whether the model found a real
-            # question the prompt should have encouraged numbering for.
             q = next_synthetic
             next_synthetic += 1
             label = (q_raw if isinstance(q_raw, str) else repr(q_raw))[:40]
             notes.append(f"Synthetic q={q} for non-numeric label {label!r}")
         if q in seen_qs:
-            # If model emitted same int twice (e.g. two "1" labels), bump to synthetic
             orig = q
             q = next_synthetic
             next_synthetic += 1
             notes.append(f"Duplicate q={orig} → synthetic q={q}")
-            label = (q_raw if isinstance(q_raw, str) else "")[:40]
-            if label:
-                notes.append(f"  (label was {label!r})")
         seen_qs.add(q)
+        r["q"] = q
+        normalized.append(r)
+    return normalized, notes
+
+
+def _emit_boxes_llm(
+    image_path: str,
+    grouped: list[dict],
+    ocr_result: dict,
+    *,
+    log: Callable[[str], None] | None = None,
+) -> dict[int, list[list[float]]]:
+    """Call 2: visually verify each group + emit final 0–1000 boxes.
+
+    Returns ``{q: boxes}`` for every question the model answered. The caller
+    falls back to deterministic geometry (``_blocks_to_boxes``) for any ``q``
+    missing from this map.
+    """
+    _log = log or (lambda _m: None)
+    grouped_text = _format_grouped_blocks(grouped, ocr_result)
+    n_q = len(grouped)
+    prompt = prompts.EMIT_BOXES.format(grouped_blocks=grouped_text)
+    _log(f"Call 2 glm-5v-turbo box emission: {n_q} question(s)…")
+    res = call_glm(
+        [image_path], prompt,
+        thinking=True, temperature=0.2, top_p=0.6, timeout=360,
+    )
+    if not res.get("success"):
+        _log(f"Call 2 FAILED: {res.get('error')}")
+        return {}
+    content = res.get("content") or ""
+    try:
+        parsed = extract_json(content)
+    except ValueError:
+        _log(f"Call 2 FAILED: could not parse JSON (head: {content[:200]!r})")
+        return {}
+    results = parsed.get("results") if isinstance(parsed, dict) else parsed
+    if not isinstance(results, list):
+        for alt_key in ("questions", "items", "data", "结果", "题目"):
+            v = parsed.get(alt_key) if isinstance(parsed, dict) else None
+            if isinstance(v, list):
+                results = v
+                break
+    if not isinstance(results, list):
+        _log(f"Call 2 FAILED: no results list (keys="
+             f"{list(parsed.keys()) if isinstance(parsed, dict) else type(parsed).__name__})")
+        return {}
+
+    boxes_map: dict[int, list[list[float]]] = {}
+    for r in results:
+        if not isinstance(r, dict):
+            continue
+        q_raw = r.get("q")
+        q: int | None = None
+        if isinstance(q_raw, bool):
+            continue
+        elif isinstance(q_raw, int):
+            q = q_raw
+        elif isinstance(q_raw, str):
+            m = re.search(r"\d+", q_raw)
+            q = int(m.group(0)) if m else None
+        if q is None:
+            continue
         raw_boxes = r.get("boxes") or []
-        clean: list[list[float]] = []
+        boxes: list[list[float]] = []
         for b in raw_boxes:
-            if not (isinstance(b, (list, tuple)) and len(b) == 4):
+            if not isinstance(b, (list, tuple)) or len(b) != 4:
                 continue
             try:
-                x1, y1, x2, y2 = [float(v) for v in b]
+                coords = [float(v) for v in b]
             except (TypeError, ValueError):
                 continue
-            if not (0 <= x1 < x2 <= 1000 and 0 <= y1 < y2 <= 1000):
-                notes.append(f"Q{q}: dropped out-of-range or degenerate box {b}")
-                continue
-            clean.append([x1, y1, x2, y2])
-        if not clean:
-            notes.append(f"Q{q}: no valid boxes after validation, dropped")
+            if (all(0 <= c <= 1000 for c in coords)
+                    and coords[0] < coords[2] and coords[1] < coords[3]):
+                boxes.append([round(c) for c in coords])
+        if boxes:
+            boxes_map[q] = boxes
+    _log(f"Call 2 done: model returned boxes for {len(boxes_map)}/{n_q} question(s)")
+    return boxes_map
+
+
+def _apply_llm_results(
+    llm_results: list[dict],
+    ocr_result: dict,
+    boxes_map: dict[int, list[list[float]]],
+) -> tuple[list[_Question], list[str]]:
+    """Merge Call 1 semantics + Call 2 boxes into internal _Question objects.
+
+    ``llm_results`` must already be normalized (stable int ``q`` — see
+    :func:`_normalize_llm_results`). ``boxes_map`` is Call 2's output
+    (``{q: boxes}``). For any ``q`` missing from the map, deterministic
+    geometry (``_blocks_to_boxes``) is used as a fallback.
+
+    Returns ``(questions, notes)``. Each _Question has final_boxes_norm /
+    final_type / final_reason set.
+    """
+    page = ocr_result["data_info"]["pages"][0]
+    W, H = int(page["width"]), int(page["height"])
+    all_elems = [Elem(b, W, H) for b in ocr_result["layout_details"][0]]
+
+    questions: list[_Question] = []
+    notes: list[str] = []
+    for r in llm_results:
+        if not isinstance(r, dict):
             continue
+        q = r["q"]  # already normalized to a stable int
+
+        block_refs = r.get("blocks") or []
+
+        # --- Prefer Call 2 LLM boxes; fall back to deterministic geometry ---
+        boxes = boxes_map.get(q)
+        resolved: list[Elem] = []
+        if boxes:
+            # Still resolve elems for the q-number sanity check below.
+            _, resolved, _ = _blocks_to_boxes(block_refs, all_elems, W, H, q=q)
+            source = "llm"
+        else:
+            boxes, resolved, geom_notes = _blocks_to_boxes(
+                block_refs, all_elems, W, H, q=q,
+            )
+            notes.extend(geom_notes)
+            if boxes:
+                notes.append(f"Q{q}: Call 2 omitted → deterministic geometry fallback")
+                source = "geom"
+            else:
+                source = ""
+
+        if not boxes:
+            if block_refs:
+                notes.append(f"Q{q}: no valid boxes, dropped")
+            else:
+                notes.append(f"Q{q}: no blocks, dropped")
+            continue
+
+        # --- q-number sanity check (cheap safety net since VERIFY is gone) ---
+        if q < 9000 and resolved:
+            joined = " ".join(e.content for e in resolved)
+            if str(q) not in joined:
+                notes.append(
+                    f"Q{q}: grouped blocks do not mention question number — low confidence"
+                )
+
         ques = _Question(q=q, groups=[], reason="")
-        ques.final_boxes_norm = clean
-        ques.final_type = r.get("type") or ("cross-column" if len(clean) > 1 else "single")
+        ques.final_boxes_norm = boxes
+        ques.final_type = (
+            r.get("type")
+            or ("cross-column" if len(boxes) > 1 else "single")
+        )
         ques.final_reason = (r.get("notes") or "").strip() or None
         questions.append(ques)
-        seen_qs.add(q)
     questions.sort(key=lambda x: x.q)
     return questions, notes
-
-
 
 
 
@@ -840,16 +861,18 @@ def run_bbox_pipeline(
     max_workers: int | None = None,
     ocr_result: dict | None = None,
 ) -> PipelineResult:
-    """Run the OCR -> batched-LLM bbox pipeline.
+    """Run the three-stage OCR + LLM bbox pipeline.
 
-    One ``layout_parsing`` call seeds OCR layout blocks; ONE glm-5v-turbo call
-    over the whole page validates & emits final per-question boxes (type-
-    agnostic: handles both objective MCQ and subjective questions). Returns a
-    :class:`PipelineResult` with ``boxes`` in 0–1000 normalized space.
+    Stage 0: one ``layout_parsing`` call seeds OCR layout blocks. Call 1: one
+    glm-5v-turbo call (GROUP_BLOCKS) groups blocks by question. Call 2: a
+    second glm-5v-turbo call (EMIT_BOXES) visually verifies each group and
+    emits final 0–1000 boxes. Deterministic geometry (``_blocks_to_boxes``)
+    is used as a per-question fallback when Call 2 omits a question or fails.
+    Returns a :class:`PipelineResult` with ``boxes`` in 0–1000 normalized space.
 
     ``language`` is forwarded to GLM-OCR (e.g. "MAL", "ENG"); ``None`` keeps
     the server default (CHN_ENG). ``max_workers`` is kept in the signature for
-    API compatibility but no longer used (the new flow is a single LLM call).
+    API compatibility but is not used.
     """
     _log = log or (lambda _m: None)
     _ = max_workers  # accepted for API compat, no longer used
@@ -887,14 +910,28 @@ def run_bbox_pipeline(
         result.notes.append("No target questions resolved.")
         return result
 
-    # --- Step 2: one batched glm-5v-turbo call over the whole page -----------
-    llm_results = _verify_batched_llm(
+    # --- Call 1: LLM block-grouping -------------------------------------------
+    raw_results = _group_blocks_llm(
         image_path, ocr_result, target_instruction, log=_log,
     )
-    questions, validation_notes = _apply_llm_results(llm_results)
+    llm_results, norm_notes = _normalize_llm_results(raw_results)
+    result.notes.extend(norm_notes)
+    if not llm_results:
+        result.notes.append("Call 1 returned no valid questions.")
+        return result
+
+    # --- Call 2: LLM box emission (visually verified) -------------------------
+    boxes_map = _emit_boxes_llm(
+        image_path, llm_results, ocr_result, log=_log,
+    )
+
+    # --- Merge Call 1 semantics + Call 2 boxes (geometry fallback per q) -----
+    questions, validation_notes = _apply_llm_results(
+        llm_results, ocr_result, boxes_map,
+    )
     result.notes.extend(validation_notes)
     if not questions:
-        result.notes.append("LLM returned no valid questions.")
+        result.notes.append("No valid questions after box emission.")
         return result
 
     # Authoritative target list is what the model actually found.
@@ -923,27 +960,108 @@ def run_bbox_pipeline(
             ok += 1
 
     result.questions = out_questions
-    _log(f"Step 2 done: {ok}/{len(out_questions)} question(s) boxed successfully")
+    _log(f"Pipeline done: {ok}/{len(out_questions)} question(s) boxed successfully")
     return result
 
 
 # ---------------------------------------------------------------------------
-# Final answer with crops (unchanged contract)
+# Final answer with crops — parallel per-crop calls (1 crop = 1 API call)
 # ---------------------------------------------------------------------------
 
 
 def answer_with_crops(
-    crop_paths: list[str],
+    crop_groups: list[tuple[str, list[str]]],
     question: str,
-    q_labels: list[str],
     *,
     log: Callable[[str], None] | None = None,
+    max_workers: int = 4,
 ) -> dict[str, Any]:
-    """Feed the cropped question images + user question back to glm-5v-turbo."""
+    """Feed each question's crop(s) to glm-5v-turbo in parallel (1 question = 1 call).
+
+    Args:
+        crop_groups: list of ``(label, [crop_paths])`` tuples — one entry per
+            question. Cross-column questions with 2 boxes pass both crop paths
+            in the same tuple so they go to the SAME call (the model needs both
+            halves to answer).
+        question: user's question.
+
+    Returns a dict shaped like:
+        ``{"success": bool, "content": str, "thinking": str | None,
+           "results": [{q_label, success, relevant, content, thinking, error}, ...]}``.
+
+    ``content`` concatenates per-question answers (filtered to drop "Not relevant"
+    responses) so the shape stays backward-compatible with the single-call past.
+    ``results`` carries the per-question breakdown for callers that want detail.
+    """
     _log = log or (lambda _m: None)
-    if not crop_paths:
-        return {"success": False, "error": "No crop images available; cannot answer."}
-    prompt = prompts.ANSWER.format(q_labels="、".join(q_labels), question=question)
-    _log(f"Answer stage: feeding {len(crop_paths)} crop image(s) to the model…")
-    res = call_glm(crop_paths, prompt, thinking=True, timeout=240)
-    return res
+    if not crop_groups:
+        return {"success": False, "error": "No crop groups available; cannot answer."}
+
+    n = len(crop_groups)
+    total_imgs = sum(len(p) for _, p in crop_groups)
+    _log(f"Answer stage: {n} question(s) / {total_imgs} crop(s) → {n} parallel glm-5v-turbo call(s)…")
+
+    def _one_call(idx: int) -> tuple[int, dict[str, Any]]:
+        label, paths = crop_groups[idx]
+        prompt = prompts.ANSWER_SINGLE.format(q_label=label, question=question)
+        res = call_glm(paths, prompt, thinking=True, timeout=240)
+        return idx, res
+
+    # Preserve input order regardless of completion order.
+    per_idx: list[dict[str, Any] | None] = [None] * n
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, n))) as ex:
+        futures = [ex.submit(_one_call, i) for i in range(n)]
+        for fut in as_completed(futures):
+            idx, res = fut.result()
+            per_idx[idx] = res
+            label, paths = crop_groups[idx]
+            ok = "✓" if res.get("success") else "✗"
+            n_imgs = len(paths)
+            suffix = f" ({n_imgs} crops)" if n_imgs > 1 else ""
+            _log(f"  [{ok}] {label}{suffix} done")
+
+    # Aggregate.
+    per_q: list[dict[str, Any]] = []
+    combined_parts: list[str] = []
+    combined_thinking: list[str] = []
+    any_success = False
+    not_relevant_marker = "Not relevant to this question"
+
+    for idx, res in enumerate(per_idx):
+        res = res or {"success": False, "error": "Worker returned no result."}
+        label = crop_groups[idx][0]
+        content = res.get("content", "") if res.get("success") else ""
+        thinking = res.get("thinking") if res.get("success") else None
+        is_relevant = bool(content) and not content.strip().startswith(not_relevant_marker)
+
+        per_q.append({
+            "q_label": label,
+            "success": bool(res.get("success")),
+            "relevant": is_relevant,
+            "content": content,
+            "thinking": thinking,
+            "error": res.get("error"),
+        })
+
+        if res.get("success") and content:
+            any_success = True
+            if is_relevant:
+                combined_parts.append(f"### {label}\n\n{content}")
+                if thinking:
+                    combined_thinking.append(f"--- {label} ---\n{thinking}")
+
+    combined_content = "\n\n---\n\n".join(combined_parts)
+    if not combined_content:
+        # Either all calls failed or all returned "Not relevant".
+        if any_success:
+            combined_content = "None of the cropped questions appear relevant to the user's question."
+        else:
+            errs = [f"{p['q_label']}: {p['error']}" for p in per_q if p["error"]]
+            combined_content = "All answer calls failed:\n" + "\n".join(errs)
+
+    return {
+        "success": any_success,
+        "content": combined_content,
+        "thinking": "\n\n".join(combined_thinking) if combined_thinking else None,
+        "results": per_q,
+    }

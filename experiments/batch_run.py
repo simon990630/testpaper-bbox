@@ -42,13 +42,16 @@ SOURCE_DIRS = [
     (ROOT / "testpaper_data" / "objective",                                                            "objective"),
     (ROOT / "testpaper_data" / "subjective",                                                           "subjective"),
     (ROOT / "testpaper_data" / "Test Sample 2 (2nd of June 2026)" / "objective" / "convert_to_8MB",    "sample2"),
+    (ROOT / "testpaper_data" / "Structured & Essay Question Samples",                                  "structured"),
+    (ROOT / "testpaper_data" / "primary_test_data",                                                    "primary"),
+    (ROOT / "testpaper_data" / "shannon_0708",                                                         "shannon"),
 ]
 STANDALONE_IMAGES = [
     (ROOT / "testpaper_data" / "homework-1783293622.jpg", "standalone"),
     (ROOT / "testpaper_data" / "IMG_1324.jpg",            "standalone"),
 ]
 
-RUNS_DIR     = ROOT / "runs_v8"
+RUNS_DIR     = ROOT / "runs_v9"
 OCR_LANGUAGE = "MAL"
 OCR_WORKERS  = 2    # GLM-OCR has tight rate limit (~10 RPM); keep low
 LLM_WORKERS  = 25   # glm-5v-turbo concurrency

@@ -1,13 +1,15 @@
-"""Prompt templates for the testpaper-bbox-mcq-driven workflow.
+"""Prompt templates for the testpaper-bbox workflow.
 
-The bbox pipeline is now OCR-driven (GLM-OCR `layout_parsing` proposes real
-layout blocks, deterministic geometry groups them into per-question candidate
-boxes). The only model prompts we still need are:
+Three-stage bbox pipeline: GLM-OCR proposes layout blocks; glm-5v-turbo
+groups them by question (Call 1, GROUP_BLOCKS); a second glm-5v-turbo call
+visually verifies each group and emits normalized boxes (Call 2, EMIT_BOXES).
+Deterministic geometry remains as a fallback when Call 2 fails.
 
-  * VERIFY   — glm-5v-turbo judges a candidate box on a zoomed overlay.
-  * INTENT   — map a free-form user question to target question numbers when
-               the regex fast-path can't find explicit numbers.
-  * ANSWER   — feed cropped question images + user question back to the model.
+  * INTENT       — map a free-form user question to target question numbers
+                   when the regex fast-path can't find explicit numbers.
+  * GROUP_BLOCKS — Call 1: glm-5v-turbo emits per-question OCR block-index groups.
+  * EMIT_BOXES   — Call 2: glm-5v-turbo visually verifies groups + emits 0–1000 boxes.
+  * ANSWER       — feed cropped question images + user question back to the model.
 
 `.format(...)` is used to fill placeholders, so any literal curly braces in
 the prompt text are escaped as `{{` / `}}`.
@@ -32,28 +34,6 @@ INTENT = """用户针对这张试卷图片提了一个问题。请判断这个�
 {{"target": "all"}}"""
 
 # ---------------------------------------------------------------------------
-# verify — judge a candidate question box drawn on a zoomed context crop.
-# Ported verbatim from .claude/skills/testpaper-bbox-mcq/scripts/bbox_mcq.py.
-# ---------------------------------------------------------------------------
-VERIFY = """这是一张试卷的【局部放大图】，我用【红框】标出了第 {q} 题（客观选择题）的候选区域。
-红框四周留了一圈边距，边距里可能露出【相邻内容】，请据此判断红框是否【完整且仅仅】框住了第 {q} 题。
-
-OCR 读到第 {q} 题应包含的文字（供核对，可能有个别识别误差）：
-{expected}
-
-检查要点：
-1. 有没有属于第 {q} 题的内容落在【红框外】被切掉？在哪条边（top/bottom/left/right），具体文字是什么？
-   题干 + 全部选项（A/B/C/D，或每个选项是图/表）都要在框内。
-2. 红框内有没有【混入】不属于第 {q} 题的内容（上一题/下一题/别栏/页眉页脚）？具体文字是什么？
-
-只输出 JSON：
-{{"q": {q}, "complete": true 或 false,
-  "cut_off": [{{"edge": "bottom", "text": "被切掉的那段原文"}}],
-  "extra": [{{"text": "混入的那段原文"}}],
-  "notes": "简述"}}
-如果完整且干净，complete=true 且 cut_off/extra 为空数组。"""
-
-# ---------------------------------------------------------------------------
 # Final answer — feed cropped question images + user question back to model.
 # ---------------------------------------------------------------------------
 ANSWER = """The images below are questions cropped from a test paper (each image is one question; see the labels for the question numbers).
@@ -69,55 +49,136 @@ The user's question: "{question}"""
 
 
 # ---------------------------------------------------------------------------
-# Batched bbox — glm-5v-turbo sees the whole page + OCR layout blocks and
-# emits final per-question normalized boxes in one call. Type-agnostic
-# (handles both objective MCQ and subjective questions). Replaces the old
-# per-question VERIFY + REFINE two-step and the deterministic grouping.
+# Final answer — SINGLE-crop variant. Each crop gets its own parallel API call
+# (1 crop = 1 call), so the prompt is framed for one question at a time.
+# Aggregation is done by the caller (pipeline.answer_with_crops).
 # ---------------------------------------------------------------------------
-BBOX_BATCHED = """【任务】
-目标范围：{targets}（"ALL" = 全部；题号列表 = 只输出那些）。
-从下面 OCR blocks + 图像里识别每一道自包含的题，输出归一化坐标框。每个 crop 会被
-独立送进 VLM 答题 —— 缺题干/上下文/选项/答题区/切一半，下游就不可能答对，宁可框大。
+ANSWER_SINGLE = """The image(s) below are ONE question cropped from a test paper (question label: {q_label}). You are one of several parallel agents, each seeing a different question. If multiple images are shown, they are parts of the SAME question (e.g. a cross-column question split across two columns) — treat them as one continuous question.
 
-==== OCR blocks（归一化 0–1000，[左,上,右,下]，以图为准，可能漏读/切碎/合并）====
+【相关性判断·先做这一步】用户的问题可能指向特定题号、特定主题、或泛指全部题目。先判断这道 crop 是否在用户问题的语义范围内 —— 不在就只输出一行 `Not relevant to this question.`（不解释、不答），让聚合器跳过你：
+  * 用户指明题号（如 "Q7"、"第3题"、"question 1"、"soalan 2"）→ 只有该题号的 crop 相关，其他一律 Not relevant。
+  * 用户指明主题或关键词（如 "那道关于骨骼的题"、"the rickets question"、"soalan fotosintesis"）→ 只有 crop 内容与该主题语义相关的才答。
+  * 用户问"所有题/全部/每道题/explain each question"或泛指 → 全部相关，都答。
+  * 判断模糊时问自己：用户拿到这道 crop 的答案会觉得有用吗？不会 → Not relevant。
+
+确认相关后，【必须严格按"前置 + 四步"流程作答，每一步都不可跳过 —— 先分析、后结论，马虎不得，细节决定对错】：
+
+【前置·上下文依赖判定（连续题/共享情境必做；独立单题可快速跳过）】
+  - 先判断这道 crop 是不是连续题/共享情境：前面还有相关题号（Q1→Q2→Q3）、题干出现 "then / after that / next / 继续 / 接着 / 此前 / 上一步"、或用 "他/她/它/两人/该物体" 指代前题里的角色 —— 出现任一就是连续题。
+  - 是连续题 → 必须先回答两个问题，再开始推理：
+    1) 本题【是否真的依赖】前面某道题的答案/状态？本题题干自带全部条件的，就视为独立题，不要把前题结果硬套进来。
+    2) 如果依赖 —— 依赖的是【哪个实体/角色/子题】的答案？前题里可能涉及多个对象（不同的人/物体/变量/子题），必须先用题干里的指代和问法锁定本题问的是哪一个，再只用该对象在前题中的状态，绝不能拿别的对象代入（对象搞错 = 后面再对也是全错）。
+       · 常见踩坑：题干里的代词（他/她/它/该对象）或主语指向前题里的某个角色，但推理时误用了前题里另一个角色的状态；或把前题针对子题 (a) 的答案套给问 (b) 的当前题。
+       · 正确做法：先把"本题针对的对象 = X，X 在前题 __ 中的状态 = Y"写出来，再继续推理。
+  - 独立单题（无前题依赖）→ 直接进第一步，不要被前题干扰。
+
+【第一步·理清题干（从头到尾逐字读，先别下结论）】
+  - 通读题干 + 全部选项/子题/答题要求，不能只看一半就开始选。
+  - 用一句话写出"这道题在问什么"（求什么 / 选什么 / 判断什么）—— 以原文为准，不凭印象。这一步没写清楚，后面全错。
+  - 列出题干给定的所有已知条件：数字、单位、前提、限制、图表信息 —— 一项都不许漏。
+  - 结合上下文理解：题干前后文、选项之间的细微差异、图表/方程与文字之间的呼应、跨栏题中两栏的衔接 —— 任何一处对不上都要标出来，不能忽略过去。
+
+【第二步·逐项分析（对每一个选项/可能性，都要写出判断依据）】
+  - 选择题：A/B/C/D（或更多）每一个都要给一句"为什么对 / 为什么错"，不能只挑一个不解释。
+  - 填空/主观题：先列出答题需要的要点、公式或证据，再组织答案。
+  - 所有依据必须来自图像里实际可见的内容或确定的知识点，不能编造、不能"感觉像"。
+
+【第三步·复核（回头看一眼，别硬撑）】
+  - 把选定的答案重新对照题干条件验证一遍：是否真的满足所有条件？有没有漏掉反例？
+  - 单位 / 符号 / 方向 / 极性 / 范围是否一致？发现矛盾立刻修正，不允许将就。
+
+【第四步·最终答案】
+  - 选择题给出"字母 + 选项原文内容"，并附一两句判断依据。
+  - 答案用英文，条理清晰、按要点组织。
+
+【硬性约束（违反即算作答失败）】
+  - 若 crop 图像不完整或有视觉问题（选项缺失、题干被切、内容看不清、题干引用的图表不在 crop 内），必须明确指出并拒绝猜测，绝不根据残缺内容硬答。
+  - 只根据图像中实际可见的内容 + 确定的知识作答；遇到不确定或知识盲区，直说"不知道"并给出客观分析，绝不编造。
+  - 不允许跳步、不允许"看起来像所以选 X"、不允许用模糊印象代替仔细核对 —— 每一个判断都要有依据。
+
+The user's question: "{question}"""
+
+
+# ---------------------------------------------------------------------------
+# Group blocks — Stage 1 of the two-stage pipeline. glm-5v-turbo sees the
+# whole page + OCR layout blocks and emits per-question block-index groups
+# (NOT coordinates). Stage 2 deterministic geometry turns indices into
+# normalized boxes. Type-agnostic: MCQ, subjective, group, other.
+# ---------------------------------------------------------------------------
+GROUP_BLOCKS = """【任务】
+你看得到这张试卷图片，也看得到下方的 OCR blocks。请【以图为准】做语义理解：图上每一道【能被独立回答的题】都是一个单元 —— 它的全部组成部分（题干 / 选项 / 答题区 / 图表 / 方程 / 共享情境 / 子题）必须一起归入。然后输出属于它的 OCR block 序号。你不需要输出坐标 —— 几何合并由下游自动完成。
+
+目标范围：{targets}（"ALL" = 全部；题号列表 = 只输出那些）。
+
+==== OCR blocks（[idx] label: content bbox=[左,上,右,下]，归一化 0–1000，以图为准，可能漏读/切碎/合并）====
 {ocr_blocks}
 
-==== 几何规则 ====
-- 边界取极值：左=min、右=max、上=题号起始、下=末行底端。题干/选项/图/表/方程/答题区逐行扫 —— 题干常比选项宽（右边不能只对齐选项），图常在题干下方或旁侧。
+==== 语义识别（靠看图理解，不是机械规则）====
+- 一道题 = 一个学生看到会作为一道独立单元来答的内容。凡是答这道题用得到的（题干、全部选项、答题空间、配图、方程、表格、共享背景），缺一块就答不下去 → 必须一起归入。宁可多包，不可切掉。
+- 【crop 独立性·分组黄金准则】下游会把每道题单独 crop 成一张图交给模型作答，模型【看不到 crop 外的任何页面内容】。所以分组的判据是：把这道题单独 crop 出来，仅凭这张 crop 能不能答？
+  * 能独立答（题干 + 选项 / 答题区 / 自带图表 全在 crop 内）→ 独立一道题。
+  * 不能独立答（依赖 crop 外的坐标图 / 几何图 / 共享表格 / passage / 案例材料 / 前一题题干）→ 必须与那些依赖内容归入【同一个 group】，整组变成一张 crop。
+  * 典型 group 场景：一张坐标图 + 围绕它的多道子题；一张图表/表格 + 多道引用题；一段阅读材料 + 多道子题；连续故事情境里后一题依赖前一题答案。
+- 【跨栏·必查（最容易漏的错）】当一栏排不下一道题时，剩余部分会【跨到下一栏顶部】继续。你必须对每道题主动做这个检查：
+  * MCQ / 客观题：题干所在的那一栏里，能不能看到 A/B/C/D 选项？只看到题干没看到选项 → 选项几乎一定在【下一栏顶部】，必须顺着阅读方向找到并归入。漏掉选项 = 学生拿到 crop 答不下去 = 违反 crop 独立性准则 = 分组失败。
+  * 主观题 / 填空题同理：题干之后的答题空间 / 续问 / 子题 如果不在同一栏，就要跨栏找到。
+  * 判断依据是【图上实际位置】（你看图直接判断），不是 OCR block 的序号顺序 —— block 序号可能按栏分段、可能交错，不可靠。
+  * 典型视觉签名：一栏底部有一道题号 + 一段题干，紧接着下一栏顶部就是 A.../B.../C.../D... 选项行；或题干末尾被截断、下一栏顶部续行。
+- 你看图就能直接判断的事（不用 OCR 告诉你）：
+  * 图上每一个题号开头的位置 = 一道新题的开始；漏掉图上可见的任何题号都是严重错误。
+  * 选项行 / 方程续行 / 子题 (a)(b)(c) 没有独立题号 → 属于上方最近的题干。
+  * 题干在一栏底、剩余内容在下一栏顶（中间无新题号）→ 跨栏同一道题，两栏 block 都归入。
+  * 一段 passage / 案例 / 数据 / 顶部指令 被多道子题引用 → 整组（情境 + 所有子题）作为一个 group（参见 crop 独立性准则）。
+  * 配图 / caption / 方程紧贴题干下方 → 属于该题。
+  * 页码 / 页眉 / 水印 → 不是题，忽略。
+- 整页 ALL 无题号时，按阅读顺序赋 1,2,3,...。若部分有题号部分无，只对有题号的赋号；无题号 block 按上下文归入相邻题。
+- 整页若只有一道大题（无题号或题号即页标题），blocks 应包含全部内容相关 block，不要按 OCR 行边界硬切。
 
-==== 形态示例（学这些 pattern + notes 怎么引用证据）====
+==== 形态示例 ====
+形态 1（跨栏 MCQ → 序号合并）：
+{{"q": 4, "type": "mcq", "blocks": [{{"idx": 12, "snippet": "4. A train"}}, {{"idx": 13, "snippet": "A. 50km"}}, {{"idx": 14, "snippet": "B. 60km"}}, {{"idx": 3, "snippet": "C. 70km"}}, {{"idx": 4, "snippet": "D. 80km"}}], "parts": ["stem","options"], "notes": "Block 12-14 = 题干+A/B（左栏底）；Block 3-4 = C/D（右栏顶，无题号前缀）"}}
 
-形态 1（单栏 MCQ：题干+选项连续）：
-{{"q": 1, "type": "mcq", "boxes": [[76,242,265,335]], "parts": ["stem","options"], "notes": ""}}
+形态 2（单栏 MCQ）：
+{{"q": 1, "type": "mcq", "blocks": [{{"idx": 5, "snippet": "1. What is"}}, {{"idx": 6, "snippet": "A. 3 B. 5"}}, {{"idx": 7, "snippet": "C. 7 D. 9"}}], "parts": ["stem","options"], "notes": ""}}
 
-形态 2（跨栏 MCQ → 必须 multi-box。**触发条件：题干可见但选项/答题区不在同栏时，必须扫下一栏顶 OCR block 找剩余部分**，找到了就 multi-box 合并，不许只输出题干框就放弃。分布不固定：可能题干+部分选项在上一栏底、剩余选项在下一栏顶；也可能题干在上一栏底、全部选项在下一栏顶；或其他形态。判断哪些内容属于同一道题，看 OCR block 内容 + 图证据）：
-{{"q": 4, "type": "mcq", "boxes": [[76,738,263,843], [263,242,478,308]], "parts": ["stem","options"],
-  "notes": "Block 12-14 = 题干+A/B（左栏底）；Block 3-4 = C/D（右栏顶，无题号前缀）"}}
+形态 3（主观题）：
+{{"q": 10, "type": "subjective", "blocks": [{{"idx": 20, "snippet": "10. Explain"}}, {{"idx": 21, "snippet": "(blank lines)"}}], "parts": ["stem","answer_space"], "notes": ""}}
 
-形态 3（主观题：题干+答题区）：
-{{"q": 10, "type": "subjective", "boxes": [[400,500,750,900]], "parts": ["stem","answer_space"], "notes": ""}}
-
-形态 4（共享上下文 group：多道题引用同一段 passage / 案例 / 数据 / 图表，或共享一句
-       顶部指令。**共享上下文 + 所有引用它的子题必须一起框进同一个 group** —— 子题
-       单独答会缺上下文。子题格式不限：(a)(b)(c)、1/2/3、Soalan 1/2/3 都算）：
-{{"q": 11, "type": "group", "boxes": [[100,200,400,500], [400,200,700,450]], "parts": ["context","sub_questions","answer_space"],
-  "notes": "Block 8 共享情境 + 子题 11(a)(b)(c) 共框"}}
-
-形态 5（阅读理解 / 共享指令：顶部 passage 或指令 + 下方多道编号题。形态 4 的特例 ——
-       编号是 1/2/3 而非 (a)(b)(c) 时容易漏，务必合并）：
-{{"q": 12, "type": "group", "boxes": [[100,100,500,300], [100,310,500,400], [100,410,500,500]], "parts": ["context","sub_questions","answer_space"],
-  "notes": "Block 5-7 = passage；Block 8-10 = Soalan 1/2/3（每题单独答都需 passage，合框）"}}
-
-形态 6（短指令 + 子题：顶部一行/几行短指令（如 "What number is represented..."、
-       "Bina ayat berdasarkan..."）+ 下方多道编号题。指令短到容易被当成 section header
-       忽略，但子题没它就不知道要做什么 —— 必须合框）：
-{{"q": 13, "type": "group", "boxes": [[100,80,500,150], [100,160,500,360], [100,370,500,570]], "parts": ["context","sub_questions","answer_space"],
-  "notes": "Block 2 = 顶部指令 'What number is represented in each question below'；Block 3-5 = Q1（位值图）；Block 6-8 = Q2（硬币图）—— 子题单独看不知要算什么，合框"}}
+形态 4（共享上下文 group：多道题引用同一段 passage / 案例 / 数据 / 图表，或共享一句顶部指令。共享上下文 + 所有引用它的子题必须一起归入同一个 group —— 子题单独答会缺上下文）：
+{{"q": 11, "type": "group", "blocks": [{{"idx": 8, "snippet": "Read the passage"}}, {{"idx": 9, "snippet": "(a) ..."}}, {{"idx": 10, "snippet": "(b) ..."}}, {{"idx": 11, "snippet": "(c) ..."}}, {{"idx": 12, "snippet": "(answer lines)"}}], "parts": ["context","sub_questions","answer_space"], "notes": "Block 8 共享情境 + 子题 11(a)(b)(c) 共框"}}
 
 ==== 输出契约 ====
 输出单个 JSON：{{"results": [ ... 上面形态 ... ]}}。不要解释、不要代码块标记。
-- q：整数，按 q 升序，不能漏题（整页无题号时按阅读顺序赋 1,2,3,...）。
-- boxes：0–1000 归一化 [左,上,右,下]，左<右、上<下。一框=内容连续；多框=跨栏或分离。
+- q：整数，按 q 升序。目标范围 = "ALL" 时必须覆盖图上所有可见的题号 —— 漏一道题比错分更严重。
 - type：mcq / subjective / group / other（说明文字、图标题等非题内容）。
-- parts：从 ["context","stem","options","sub_questions","answer_space","figure","table","equation"] 选框内实际包含的部分。
-- notes：跨栏/OCR 漏读/共享上下文等情况必须引用具体证据（block idx 或原文片段）；无可述留空。"""
+- blocks：数组，每项 = {{"idx": <OCR block 序号>, "snippet": "<该 block 原文前 20 字>"}}。跨栏/共享上下文时序号可来自不同栏。
+- parts：从 ["context","stem","options","sub_questions","answer_space","figure","table","equation"] 选实际包含的部分。
+- notes：跨栏 / 共享上下文 / OCR 漏读必须引用 block idx；无可述留空。"""
+
+
+# ---------------------------------------------------------------------------
+# Emit boxes — Call 2 of the two-LLM-call pipeline. glm-5v-turbo sees the
+# whole page + Call 1's per-question block groups (with their OCR bboxes) and
+# emits the final 0–1000 box(es) per question. The model visually verifies
+# each group covers the complete question and extends boxes to fill OCR gaps
+# (missed figures, cut-off options). Deterministic geometry is the fallback.
+# ---------------------------------------------------------------------------
+EMIT_BOXES = """【任务】
+下方是 Stage 1 对这张试卷图片的 OCR 分组结果。你的任务是【看图】为每道题输出最终归一化 bbox —— 核对每组的 OCR block 是否完整框住该题，并根据图像修正/扩展框边界。
+
+==== 分组结果（每题 = 属于该题的 OCR block 序号 + 原文片段 + bbox=[左,上,右,下] 归一化 0–1000）====
+{grouped_blocks}
+
+==== 输出规则 ====
+- 【必须看图核对】OCR block 的 bbox 可能漏读/切碎/合并。你要根据图像修正最终框边界，不能直接照抄 OCR bbox。
+- 框必须完整包住整道题：题干 + 全部选项 / 答题区 / 图表 / 方程。宁可稍大，不可切掉内容。
+- 若图像中该题有 OCR 漏掉的内容（图表、方程、被切掉的选项行），扩展框去覆盖它。
+- 同栏内连续的 block → 合并成 1 个 box。
+- 跨栏题（题干在左/上栏底、选项/答题区在右/下栏顶）→ 输出 2 个 box，各自覆盖一栏的区域。
+- 共享上下文 group（passage / 案例 + 子题共框）→ 覆盖完整 group 的 box(es)。
+- 不要漏题，q 与上方分组结果一致。
+
+==== 输出契约 ====
+输出单个 JSON：{{"results": [{{"q": 1, "boxes": [[左,上,右,下], ...]}}, ...]}}。不要解释、不要代码块标记。
+- q：整数，与分组结果中的 q 一致，按升序。
+- boxes：数组，每项 = [左,上,右,下]，归一化 0–1000。单栏题 1 个 box；跨栏题 2 个 box。"""
