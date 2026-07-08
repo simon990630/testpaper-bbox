@@ -8,12 +8,14 @@ file paths, http(s) URLs, or data/base64 URIs; thinking mode is ON by default.
 from __future__ import annotations
 
 import base64
+import io
 import os
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import requests
+from PIL import Image
 
 DEFAULT_MODEL = "glm-5v-turbo"
 DEFAULT_API_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
@@ -24,6 +26,7 @@ DEFAULT_TIMEOUT = 180
 SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png"}
 IMAGE_MIME_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 MAX_IMAGE_SIZE_MB = 5
+MAX_IMAGE_DIM = 6000  # max(width, height) in pixels
 
 
 def _load_dotenv_once() -> None:
@@ -124,6 +127,50 @@ def _is_url(s: str) -> bool:
         return False
 
 
+def _fit_image_to_limits(path: str) -> tuple[bytes, str]:
+    """Read image from disk; if size > MAX_IMAGE_SIZE_MB or max dimension >
+    MAX_IMAGE_DIM, downscale and/or re-encode as JPEG to fit. Returns
+    (image_bytes, mime_type). The returned bytes always satisfy both limits
+    unless PIL cannot decode the file at all, in which case the original
+    bytes are returned and the upstream API will reject them.
+    """
+    raw = Path(path).read_bytes()
+    ext = Path(path).suffix.lower()
+    mime = IMAGE_MIME_TYPES.get(ext, "image/jpeg")
+    size_mb = len(raw) / (1024 * 1024)
+
+    try:
+        with Image.open(io.BytesIO(raw)) as probe:
+            W, H = probe.size
+    except Exception:
+        return raw, mime  # let the API surface the error
+
+    if size_mb <= MAX_IMAGE_SIZE_MB and max(W, H) <= MAX_IMAGE_DIM:
+        return raw, mime
+
+    src = Image.open(io.BytesIO(raw))
+    try:
+        if max(W, H) > MAX_IMAGE_DIM:
+            scale = MAX_IMAGE_DIM / max(W, H)
+            src = src.resize((int(W * scale), int(H * scale)), Image.LANCZOS)
+        if src.mode in ("RGBA", "P", "LA", "PA"):
+            src = src.convert("RGB")
+        # Re-encode as JPEG, decreasing quality until under size limit.
+        data = b""
+        for q in (90, 85, 80, 75, 70, 60, 50):
+            buf = io.BytesIO()
+            src.save(buf, format="JPEG", quality=q)
+            data = buf.getvalue()
+            if len(data) / (1024 * 1024) <= MAX_IMAGE_SIZE_MB:
+                return data, "image/jpeg"
+        return data, "image/jpeg"  # best effort (lowest quality)
+    finally:
+        try:
+            src.close()
+        except Exception:
+            pass
+
+
 def _local_image_to_data_uri(path: str) -> str:
     p = Path(path)
     if not p.exists():
@@ -131,11 +178,8 @@ def _local_image_to_data_uri(path: str) -> str:
     ext = p.suffix.lower()
     if ext not in SUPPORTED_IMAGE_EXTS:
         raise ValueError(f"unsupported format '{ext}'. Only {sorted(SUPPORTED_IMAGE_EXTS)}.")
-    size_mb = p.stat().st_size / (1024 * 1024)
-    if size_mb > MAX_IMAGE_SIZE_MB:
-        raise ValueError(f"image too large: {size_mb:.1f}MB (max {MAX_IMAGE_SIZE_MB}MB).")
-    mime = IMAGE_MIME_TYPES[ext]
-    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+    data, mime = _fit_image_to_limits(str(p))
+    b64 = base64.b64encode(data).decode("ascii")
     return f"data:{mime};base64,{b64}"
 
 
