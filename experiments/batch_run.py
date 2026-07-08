@@ -48,7 +48,7 @@ STANDALONE_IMAGES = [
     (ROOT / "testpaper_data" / "IMG_1324.jpg",            "standalone"),
 ]
 
-RUNS_DIR     = ROOT / "runs_v7"
+RUNS_DIR     = ROOT / "runs_v8"
 OCR_LANGUAGE = "MAL"
 OCR_WORKERS  = 2    # GLM-OCR has tight rate limit (~10 RPM); keep low
 LLM_WORKERS  = 25   # glm-5v-turbo concurrency
