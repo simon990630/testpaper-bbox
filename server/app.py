@@ -176,6 +176,7 @@ def _run_ask(session_id: str, question: str, emit) -> None:
 
     crops_payload: list[dict] = []
     crop_groups: list[tuple[str, list[str]]] = []
+    answer_qs: list[int] = []
 
     for qr in pipeline.questions:
         if not qr.boxes:
@@ -210,19 +211,34 @@ def _run_ask(session_id: str, question: str, emit) -> None:
         # All crops for this question go to ONE parallel call (handles cross-column
         # questions: both halves seen together so the model can answer).
         crop_groups.append((f"Q{qr.q}", group_paths))
+        answer_qs.append(qr.q)
 
     # Push crops to the client BEFORE the slow answer call.
     emit({"type": "crops", "crops": crops_payload})
 
-    # 3) answer using the crops.
+    # 3) answer using the crops — stream per-question answers as they complete.
     if crop_groups:
         total_crops = sum(len(p) for _, p in crop_groups)
         _log(f"Answering from {len(crop_groups)} question(s) / {total_crops} crop(s) (parallel, may take 30–90s)…")
-        ans = answer_with_crops(crop_groups, question, log=_log)
-        if ans.get("success"):
-            emit({"type": "answer", "answer": ans.get("content", ""), "thinking": ans.get("thinking")})
-        else:
-            emit({"type": "answer", "answer": "", "thinking": None})
+
+        _not_relevant = "Not relevant to this question"
+
+        def _on_answer(idx: int, res: dict) -> None:
+            q_num = answer_qs[idx] if idx < len(answer_qs) else None
+            content = res.get("content", "") if res.get("success") else ""
+            relevant = bool(content) and not content.strip().startswith(_not_relevant)
+            emit({
+                "type": "answer",
+                "q": q_num,
+                "q_label": crop_groups[idx][0],
+                "content": content,
+                "relevant": relevant,
+                "thinking": res.get("thinking") if res.get("success") else None,
+                "error": res.get("error") if not res.get("success") else None,
+            })
+
+        ans = answer_with_crops(crop_groups, question, log=_log, on_result=_on_answer)
+        if not ans.get("success"):
             _log(f"Answering failed: {ans.get('error')}")
     else:
         emit({"type": "answer", "answer": "", "thinking": None})
@@ -237,8 +253,7 @@ def _run_ask_collect(session_id: str, question: str) -> dict:
         "session_id": session_id,
         "question": question,
         "targets": [],
-        "answer": "",
-        "thinking": None,
+        "answers": [],
         "crops": [],
         "notes": [],
         "log": [],
@@ -255,8 +270,25 @@ def _run_ask_collect(session_id: str, question: str) -> dict:
         elif t == "crops":
             payload["crops"] = evt.get("crops", [])
         elif t == "answer":
-            payload["answer"] = evt.get("answer", "")
-            payload["thinking"] = evt.get("thinking")
+            # Per-question answer event (streamed from answer_with_crops).
+            if "q" in evt:
+                payload["answers"].append({
+                    "q": evt.get("q"),
+                    "q_label": evt.get("q_label"),
+                    "content": evt.get("content", ""),
+                    "relevant": evt.get("relevant", False),
+                    "thinking": evt.get("thinking"),
+                    "error": evt.get("error"),
+                })
+            else:
+                # Legacy single-answer fallback (no crops case).
+                payload["answers"].append({
+                    "q": None, "q_label": None,
+                    "content": evt.get("answer", ""),
+                    "relevant": bool(evt.get("answer", "")),
+                    "thinking": evt.get("thinking"),
+                    "error": None,
+                })
         elif t == "error":
             error_holder["msg"] = evt["msg"]
 
@@ -275,7 +307,7 @@ def _run_ask_collect(session_id: str, question: str) -> dict:
 
 def _part_role(qr, part_idx: int, total: int) -> str:
     """Human label for a crop part (mainly for cross-column stem/options)."""
-    if qr.type == "cross-column" and total == 2:
+    if len(qr.boxes) > 1 and total == 2:
         return "Stem" if part_idx == 0 else "Options"
     return ""
 

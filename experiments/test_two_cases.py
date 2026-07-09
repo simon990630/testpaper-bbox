@@ -34,20 +34,18 @@ def draw_overlay(img_path: Path, questions, out_path: Path) -> None:
     overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
     d = ImageDraw.Draw(overlay)
     COLOR = {1: (230, 30, 30, 200), 2: (40, 110, 230, 200),
-             "group": (60, 170, 90, 200), "err": (120, 120, 120, 200)}
+             "err": (120, 120, 120, 200)}
     for qr in questions:
         if not qr.boxes:
             color = COLOR["err"]
         elif len(qr.boxes) > 1:
             color = COLOR[2]
-        elif qr.type == "group":
-            color = COLOR["group"]
         else:
             color = COLOR[1]
         for box in qr.boxes:
             x1, y1, x2, y2 = denormalize(box, W, H)
             d.rectangle([x1, y1, x2, y2], outline=color, width=max(4, W // 400))
-            d.text((x1 + 6, y1 + 4), f"Q{qr.q}/{qr.type}", fill=color)
+            d.text((x1 + 6, y1 + 4), f"Q{qr.q}", fill=color)
     Image.alpha_composite(img, overlay).convert("RGB").save(out_path)
 
 

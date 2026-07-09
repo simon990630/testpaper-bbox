@@ -124,6 +124,14 @@
   }
   .iconbtn:hover { border-color: var(--accent); color: #fff; }
 
+  .qanswer { padding: 10px 12px 12px; border-top: 1px solid var(--border); }
+  .qanswer:empty { display: none; }
+  .qanswer .ans-waiting { color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 8px; }
+  .qanswer .ans-body { font-size: 14px; line-height: 1.65; white-space: pre-wrap; word-break: break-word; color: var(--text); }
+  .qanswer .ans-muted { color: var(--muted); font-size: 13px; font-style: italic; }
+  .qanswer .ans-err { color: var(--danger); font-size: 13px; }
+  .qanswer .ans-label { font-size: 11px; color: var(--accent-2); margin-bottom: 4px; font-weight: 600; }
+
   .meta-toggle { font-size: 12px; color: var(--muted); cursor: pointer; margin-top: 8px; user-select: none; }
   .meta-toggle:hover { color: var(--accent); }
   .meta-box { margin-top: 8px; font-size: 12px; color: var(--muted); background: #12152400; border-left: 2px solid var(--border); padding: 4px 10px; display: none; }
@@ -364,12 +372,18 @@ function handleEvent(evt, bot, pmsg, collected) {
       renderCrops(bot, evt.crops || []);
       break;
     case "answer": {
-      collected.thinking = evt.thinking || null;
+      // Per-question answer: place inside the matching crop group.
+      if (evt.q != null) {
+        const slot = bot.querySelector(`.qgroup[data-q="${evt.q}"] .qanswer`);
+        if (slot) { renderAnswer(slot, evt); break; }
+      }
+      // Fallback (no crops / no matching group): show in the bubble.
       bot.querySelector(".progress")?.remove();
       const bubble = bot.querySelector(".bubble");
       bubble.style.display = "block";
-      bubble.textContent = (evt.answer && evt.answer.trim())
-        ? evt.answer
+      const txt = (evt.content != null ? evt.content : evt.answer) || "";
+      bubble.textContent = txt.trim()
+        ? txt
         : "(The model returned no text answer — see the crops and log above.)";
       break;
     }
@@ -393,8 +407,10 @@ function renderCrops(bot, crops) {
   crops.forEach(g => {
     const group = document.createElement("div");
     group.className = "qgroup";
-    const tagCls = g.type === "cross-column" ? "cross" : "single";
-    const tagTxt = g.type === "cross-column" ? "Cross-column" : "Single-column";
+    group.setAttribute("data-q", g.q);
+    const nImgs = (g.images || []).length;
+    const tagCls = nImgs > 1 ? "cross" : "single";
+    const tagTxt = nImgs > 1 ? "Multi-crop" : "Single";
     let head = `<div class="qhead"><b>Question ${g.q}</b><span class="tag ${tagCls}">${tagTxt}</span>`;
     if (g.reason) head += `<span class="tag">${g.reason}</span>`;
     if (g.error) head += `<span class="err">⚠ ${g.error}</span>`;
@@ -417,9 +433,47 @@ function renderCrops(bot, crops) {
         </div>`;
     });
     body += `</div>`;
+    // Answer slot — filled when the per-question answer event arrives.
+    if (g.images && g.images.length) {
+      body += `<div class="qanswer"><div class="ans-waiting"><span class="spinner"></span> Answering…</div></div>`;
+    }
     group.innerHTML = head + body;
     cropsEl.appendChild(group);
   });
+}
+
+function renderAnswer(slot, evt) {
+  slot.innerHTML = "";
+  if (evt.error) {
+    slot.innerHTML = `<div class="ans-err">⚠ ${escapeHtml(evt.error)}</div>`;
+    return;
+  }
+  const content = (evt.content || "").trim();
+  if (!content) {
+    slot.innerHTML = `<div class="ans-muted">(No answer returned.)</div>`;
+    return;
+  }
+  if (!evt.relevant && content.startsWith("Not relevant")) {
+    slot.innerHTML = `<div class="ans-muted">Not relevant to your question.</div>`;
+    return;
+  }
+  const body = document.createElement("div");
+  body.className = "ans-body";
+  body.textContent = content;
+  slot.appendChild(body);
+  if (evt.thinking) {
+    const id = "t" + Math.random().toString(36).slice(2, 8);
+    const toggle = document.createElement("div");
+    toggle.className = "meta-toggle";
+    toggle.textContent = "▸ Model thinking";
+    toggle.onclick = () => document.getElementById(id).classList.toggle("show");
+    const box = document.createElement("div");
+    box.className = "meta-box";
+    box.id = id;
+    box.innerHTML = `<div class="line">${escapeHtml(evt.thinking)}</div>`;
+    slot.appendChild(toggle);
+    slot.appendChild(box);
+  }
 }
 
 function renderMeta(bot, d) {

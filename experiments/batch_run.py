@@ -51,7 +51,7 @@ STANDALONE_IMAGES = [
     (ROOT / "testpaper_data" / "IMG_1324.jpg",            "standalone"),
 ]
 
-RUNS_DIR     = ROOT / "runs_v9"
+RUNS_DIR     = ROOT / "runs_v12"
 OCR_LANGUAGE = "MAL"
 OCR_WORKERS  = 2    # GLM-OCR has tight rate limit (~10 RPM); keep low
 LLM_WORKERS  = 25   # glm-5v-turbo concurrency
@@ -59,7 +59,6 @@ OCR_RETRY_BACKOFFS = [10, 30, 60]  # seconds, retry on 429 / network errors
 
 COLOR_SINGLE = (230, 30, 30, 200)
 COLOR_MULTI  = (40, 110, 230, 200)
-COLOR_GROUP  = (60, 170, 90, 200)
 COLOR_ERR    = (120, 120, 120, 200)
 
 PRINT_LOCK = threading.Lock()
@@ -84,8 +83,6 @@ def _draw_overlay(img_path: Path, questions: list, out_path: Path) -> None:
             color = COLOR_ERR
         elif len(qr.boxes) > 1:
             color = COLOR_MULTI
-        elif qr.type == "group":
-            color = COLOR_GROUP
         else:
             color = COLOR_SINGLE
         for box in qr.boxes:
@@ -240,13 +237,12 @@ def main() -> None:
                 n_q = len(qs_with_boxes)
                 n_box = sum(len(q.boxes) for q in qs_with_boxes)
                 multi = [q.q for q in qs_with_boxes if len(q.boxes) > 1]
-                types = sorted({q.type for q in qs_with_boxes})
                 _log(f"[{completed:>2}/{total}] [{page_name}] {n_q} q, {n_box} boxes, "
-                     f"types={types} multi={multi}")
+                     f"multi={multi}")
                 summary_by_path[img_path] = {
                     "page": page_name, "image": str(img_path),
                     "questions": n_q, "boxes": n_box,
-                    "types": types, "multi": multi,
+                    "multi": multi,
                     "notes": list(result.notes),
                 }
     _log(f"\n--- Stage 2 LLM done in {time.time()-t_llm_start:.1f}s ---\n")
@@ -258,16 +254,15 @@ def main() -> None:
     _log(f"Wrote {RUNS_DIR / '_summary_v2.json'} ({len(summary)} pages)\n")
 
     _log("=== SUMMARY ===")
-    _log(f"{'page':<55} {'q':>3} {'box':>4} {'multi':<10} {'types':<25}")
+    _log(f"{'page':<55} {'q':>3} {'box':>4} {'multi':<10}")
     for e in summary:
         multi_str = ",".join(str(q) for q in e.get("multi", []))
-        types_str = ",".join(e.get("types", []))
         err = e.get("error")
         if err:
             _log(f"{e['page']:<55} ERROR: {err[:60]}")
         else:
             _log(f"{e['page']:<55} {e.get('questions',0):>3} {e.get('boxes',0):>4} "
-                 f"{multi_str:<10} {types_str:<25}")
+                 f"{multi_str:<10}")
 
 
 if __name__ == "__main__":

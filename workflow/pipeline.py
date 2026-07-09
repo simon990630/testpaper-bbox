@@ -40,7 +40,7 @@ from .parsing import extract_json
 @dataclass
 class QuestionResult:
     q: int
-    type: str  # "single" | "cross-column"
+    type: str  # "single" | "multi" (derived from box count)
     boxes: list[list[float]] = field(default_factory=list)  # 0-1000 normalized
     reason: str | None = None
     ocr: dict[str, Any] = field(default_factory=dict)
@@ -627,10 +627,9 @@ def _format_grouped_blocks(grouped: list[dict], ocr_result: dict) -> str:
         if not isinstance(g, dict):
             continue
         q = g.get("q", "?")
-        qtype = g.get("type", "?")
         parts = g.get("parts") or []
         parts_str = ",".join(parts) if parts else "-"
-        lines.append(f"Q{q} (type={qtype}, parts=[{parts_str}]):")
+        lines.append(f"Q{q} (parts=[{parts_str}]):")
         for ref in (g.get("blocks") or []):
             idx = ref.get("idx") if isinstance(ref, dict) else ref
             if isinstance(idx, bool) or not isinstance(idx, int):
@@ -840,10 +839,7 @@ def _apply_llm_results(
 
         ques = _Question(q=q, groups=[], reason="")
         ques.final_boxes_norm = boxes
-        ques.final_type = (
-            r.get("type")
-            or ("cross-column" if len(boxes) > 1 else "single")
-        )
+        ques.final_type = "multi" if len(boxes) > 1 else "single"
         ques.final_reason = (r.get("notes") or "").strip() or None
         questions.append(ques)
     questions.sort(key=lambda x: x.q)
@@ -947,7 +943,7 @@ def run_bbox_pipeline(
             [max(0, min(1000, int(round(v)))) for v in b]
             for b in boxes_norm
         ]
-        qtype = ques.final_type or ("cross-column" if len(boxes_norm) > 1 else "single")
+        qtype = ques.final_type or ("multi" if len(boxes_norm) > 1 else "single")
         out_questions.append(QuestionResult(
             q=ques.q,
             type=qtype,
@@ -975,6 +971,7 @@ def answer_with_crops(
     *,
     log: Callable[[str], None] | None = None,
     max_workers: int = 4,
+    on_result: Callable[[int, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Feed each question's crop(s) to glm-5v-turbo in parallel (1 question = 1 call).
 
@@ -992,6 +989,7 @@ def answer_with_crops(
     ``content`` concatenates per-question answers (filtered to drop "Not relevant"
     responses) so the shape stays backward-compatible with the single-call past.
     ``results`` carries the per-question breakdown for callers that want detail.
+    ``on_result`` (if given) fires per-question as each call completes (streaming).
     """
     _log = log or (lambda _m: None)
     if not crop_groups:
@@ -1019,6 +1017,11 @@ def answer_with_crops(
             n_imgs = len(paths)
             suffix = f" ({n_imgs} crops)" if n_imgs > 1 else ""
             _log(f"  [{ok}] {label}{suffix} done")
+            if on_result:
+                try:
+                    on_result(idx, res)
+                except Exception:
+                    pass  # callback errors must not break the pipeline
 
     # Aggregate.
     per_q: list[dict[str, Any]] = []
