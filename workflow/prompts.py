@@ -59,7 +59,7 @@ ANSWER_SINGLE = """The image(s) below are ONE question cropped from a test paper
   * 题干被截断、选项缺失、配图 / 方程 / 表格不在 crop 内
   * 任何答题必需的信息看不见、不清晰、被切掉
   * 内容残缺导致无法确定地问什么
-此时只输出一句简短回复（不超过 20 字），例如："内容缺失，无法回答。" / "信息不完整，无法作答。" / "我的能力不能回复这个问题。" —— 越短越好，不给部分答案、不推测缺失内容。
+此时只输出一句简短回复，例如："Content incomplete, cannot answer." / "Missing information, unable to answer." / "I'm unable to answer this question." —— 越短越好，不给部分答案、不推测缺失内容。用与用户提问相同的语言回复。
 
 【相关性判断·先做这一步】用户的问题可能指向特定题号、特定主题、或泛指全部题目。先判断这道 crop 是否在用户问题的语义范围内 —— 不在就只输出一行 `Not relevant to this question.`（不解释、不答），让聚合器跳过你：
   * 用户指明题号（如 "Q7"、"第3题"、"question 1"、"soalan 2"）→ 只有该题号的 crop 相关，其他一律 Not relevant。
