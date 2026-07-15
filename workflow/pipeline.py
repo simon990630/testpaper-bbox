@@ -23,6 +23,7 @@ Public entry points:
 from __future__ import annotations
 
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1003,6 +1004,44 @@ def answer_with_crops(
         label, paths = crop_groups[idx]
         prompt = prompts.ANSWER_SINGLE.format(q_label=label, question=question)
         res = call_glm(paths, prompt, thinking=True, timeout=240)
+
+        # 后置置信度校验：对成功 + 相关 + 非残缺的第一轮结果，独立再看图判一次。
+        if res.get("success"):
+            content = (res.get("content") or "").strip()
+            skip = (not content
+                    or content.startswith("Not relevant to this question")
+                    or (len(content) < 120 and any(
+                        m in content.lower() for m in (
+                            "content incomplete", "cannot answer",
+                            "unable to answer", "missing information",
+                            "i'm unable to answer"))))
+            if not skip:
+                vprompt = prompts.VERIFY.format(
+                    q_label=label, question=question,
+                    first_content=content,
+                    first_thinking=res.get("thinking") or "",
+                )
+                vres = call_glm(paths, vprompt, thinking=True, timeout=240)
+                if not vres.get("success"):
+                    # 智谱偶发 1210 invalid input（E2E 测试确认非长度/内容触发，重试可绕过）
+                    _log(f"  [!] {label} verify attempt 1 failed ({vres.get('error', '')[:120]}); retrying in 2s…")
+                    time.sleep(2)
+                    vres = call_glm(paths, vprompt, thinking=True, timeout=240)
+                if vres.get("success"):
+                    try:
+                        vobj = extract_json(vres.get("content", ""))
+                        final = (vobj.get("final_answer") or "").strip() or content
+                        confident = bool(vobj.get("confident"))
+                        res = {**res, "content": final, "confident": confident,
+                               "verify_reason": vobj.get("reason") or ""}
+                    except ValueError as e:
+                        _log(f"  [!] {label} verify parse failed ({e}); using first-round answer")
+                        res = {**res, "confident": None}
+                else:
+                    _log(f"  [!] {label} verify call failed: {vres.get('error')}; using first-round answer")
+                    res = {**res, "confident": None}
+            else:
+                res = {**res, "confident": None}
         return idx, res
 
     # Preserve input order regardless of completion order.
@@ -1016,7 +1055,13 @@ def answer_with_crops(
             ok = "✓" if res.get("success") else "✗"
             n_imgs = len(paths)
             suffix = f" ({n_imgs} crops)" if n_imgs > 1 else ""
-            _log(f"  [{ok}] {label}{suffix} done")
+            conf = res.get("confident")
+            conf_tag = ""
+            if conf is True:
+                conf_tag = " [verify: OK]"
+            elif conf is False:
+                conf_tag = " [verify: LOW → 无法确认]"
+            _log(f"  [{ok}] {label}{suffix}{conf_tag} done")
             if on_result:
                 try:
                     on_result(idx, res)
@@ -1043,6 +1088,7 @@ def answer_with_crops(
             "relevant": is_relevant,
             "content": content,
             "thinking": thinking,
+            "confident": res.get("confident"),
             "error": res.get("error"),
         })
 

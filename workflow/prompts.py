@@ -95,7 +95,19 @@ ANSWER_SINGLE = """The image(s) below are ONE question cropped from a test paper
 
 【第四步·最终答案】
   - 选择题给出"字母 + 选项原文内容"，并附一两句判断依据。
-  - 答案用英文，条理清晰、按要点组织。
+  - 答案用与用户提问相同的语言（用户用什么语言问就用什么语言答），条理清晰、按要点组织。
+
+【第五步·置信度自检（内部判断，影响答案如何表达；不要在答案里标注置信度）】
+回顾你的推理过程，诚实评估每个结论的把握程度。模型最了解自己哪里是看清的、哪里是猜的 —— 这一步的目的是【让你在内部判断哪些结论站得住、哪些站不住】，从而决定最终答案怎么写，而不是把犹豫暴露给用户：
+  * 关键信息是【亲眼看清并确认】的，还是【因为图像不清晰而推测 / 补全】的？钟表指针位置、手写文字、模糊数字、图表细节 —— 凡是看不清而靠"大概""应该"补全的，都不是高把握。
+  * 推理中是否存在对同一结论反复拿不定的情况？某个判断在思考中推翻了多次仍未收敛到确定结论 = 把握不足。
+
+根据自检结果决定最终答案怎么表达（注意：不要在答案里输出 HIGH/MEDIUM/LOW 这类置信度标签，置信度只用于你内部决定下面怎么写）：
+  * 把握充分（亲眼确认、推理无犹豫）→ 正常断言式作答。
+  * 把握不足的部分 → 不要用"应该是""大概是"硬凑成确定的答案；如实说"此处因图像不清无法确认"，或干脆不给出该部分的结论。
+  * 整道题的关键信息都看不清、推理无法收敛 → 按"无法确定"处理，简短说明卡在哪里（例如"钟表指针位置因图像模糊无法确认"），不要猜一个具体答案。
+
+最终答案应当读起来像是一个【已经把不确定部分筛掉的、只保留有把握内容】的回答 —— 读者看到的是结论，不是你的犹豫过程。
 
 【硬性约束（违反即算作答失败）】
   - 若 crop 图像不完整或有视觉问题（选项缺失、题干被切、内容看不清、题干引用的图表不在 crop 内），必须明确指出并拒绝猜测，绝不根据残缺内容硬答。
@@ -103,6 +115,45 @@ ANSWER_SINGLE = """The image(s) below are ONE question cropped from a test paper
   - 不允许跳步、不允许"看起来像所以选 X"、不允许用模糊印象代替仔细核对 —— 每一个判断都要有依据。
 
 The user's question: "{question}"""
+
+
+# ---------------------------------------------------------------------------
+# Verify — 后置置信度校验（answer stage 的第二轮独立调用）。一个独立的
+# glm-5v-turbo 调用看 crop 图 + 第一轮的 content / thinking，题目级判断这道
+# 题是否有把握；没把握的整题标记"无法确认"，不让猜测冒充结论。
+# ---------------------------------------------------------------------------
+VERIFY = """你在校验【另一轮 glm-5v-turbo 对一道试卷题的作答】是否站得住。你能看到这道题的 crop 图，也能看到那一轮的最终答案和推理过程。你的任务是【独立判断】这道题整体是否有把握 —— 没把握就把它判为无法确认，不要让猜测冒充结论。
+
+题目标签：{q_label}
+用户的问题：{question}
+
+==== 第一轮的最终答案（first_answer）====
+{first_content}
+
+==== 第一轮的推理过程（first_thinking，含它的犹豫）====
+{first_thinking}
+
+==== 三看·判断依据（都要想）====
+1. 看图：first_answer 里的关键结论（钟表指针位置、手写文字、数字、图表细节、选项字母等）在 crop 上是否真的【清晰可见、能辨认】？图像是否模糊 / 分辨率不足 / 被遮挡，导致那些结论其实是【猜的】而非【看清的】？
+2. 看 thinking：第一轮推理是否存在反复推翻、列举多种可能却始终没收敛的情况？（「6:28? 6:30? 6:25?」这类来回摇摆 = 把握不足的强信号；反复 "wait / actually / 让我再看看" 之后仍拿不准 = 没把握。）
+3. 看 content：最终答案里有没有 "应该 / 大概 / 可能 / or" 这种把多个可能并列或折中的措辞？有没有把看不清的细节写成了确定的结论？
+
+==== 判定规则（题目级）====
+- 关键部分（决定答案对错的那个信息）在图上看不清、或推理反复推翻后未收敛 → confident=false，整道题按"无法确认"处理。
+- 关键信息图上清晰、推理收敛、结论有图像证据支撑 → confident=true，认可第一轮答案。
+
+==== 输出契约 ====
+输出单个 JSON（不要解释、不要代码块标记）：
+{{"confident": true, "final_answer": "", "reason": "<why confident: what was clearly seen / how reasoning converged>"}}
+或
+{{"confident": false, "final_answer": "<one line on what's stuck, e.g. 'Clock hand positions are ambiguous due to blurry image; cannot determine a single reliable time'>", "reason": "<why not confident: what's unclear in the image / where thinking wavered>"}}
+
+LANGUAGE (important): Both final_answer and reason MUST be written in the SAME language as the user's question above — whatever language the question uses (English, Chinese, Malay, etc.). Match the question's language exactly; do not default to Chinese just because these instructions are in Chinese.
+
+注意：
+- confident=true 时 final_answer 留空字符串 ""（pipeline 会自动用第一轮答案）。
+- confident=false 时 final_answer 是一句简短的"无法确认 + 卡点"说明（不要给猜测性答案）。
+- 判断要基于【你亲眼在图上看到的】+【thinking 里的犹豫证据】，不要凭空臆测图像质量。"""
 
 
 # ---------------------------------------------------------------------------
