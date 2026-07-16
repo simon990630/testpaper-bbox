@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -281,3 +282,110 @@ def call_glm(
     if choice.get("finish_reason") == "sensitive":
         out["warning"] = "Content blocked by safety review (finish_reason: sensitive)."
     return out
+
+
+def call_glm_stream(
+    images: list[str],
+    prompt: str,
+    *,
+    thinking: bool = True,
+    model: str = DEFAULT_MODEL,
+    temperature: float = 0.8,
+    top_p: float = 0.6,
+    max_tokens: int | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+):
+    """Stream glm-5v-turbo with SSE. Yields dict chunks:
+
+        {"type": "thinking_delta", "text": "..."}  # reasoning_content increment
+        {"type": "content_delta", "text": "..."}   # answer increment
+        {"type": "done", "usage": {...}}           # stream finished
+        {"type": "error", "error": "..."}          # failure
+    """
+    api_key = get_api_key()
+    if not api_key:
+        yield {"type": "error", "error": "ZHIPU_API_KEY not configured."}
+        return
+    if not images:
+        yield {"type": "error", "error": "At least one image is required."}
+        return
+
+    try:
+        content: list[dict[str, Any]] = [
+            {"type": "image_url", "image_url": {"url": _normalize_image(img)}}
+            for img in images
+        ]
+    except ValueError as e:
+        yield {"type": "error", "error": str(e)}
+        return
+    content.append({"type": "text", "text": prompt})
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [{"role": "user", "content": content}],
+        "temperature": temperature,
+        "top_p": top_p,
+        "stream": True,
+    }
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+    if thinking:
+        payload["thinking"] = {"type": "enabled"}
+
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    try:
+        resp = requests.post(
+            get_api_url(), headers=headers, json=payload, timeout=timeout, stream=True
+        )
+    except requests.Timeout:
+        yield {"type": "error", "error": f"Request timed out after {timeout}s."}
+        return
+    except requests.RequestException as e:
+        yield {"type": "error", "error": f"Request failed: {e}"}
+        return
+
+    if resp.status_code in (401, 403):
+        yield {"type": "error", "error": f"Authentication failed ({resp.status_code})."}
+        return
+    if resp.status_code == 429:
+        yield {"type": "error", "error": "Rate limited (429)."}
+        return
+    if resp.status_code >= 400:
+        yield {"type": "error", "error": f"API error ({resp.status_code}): {resp.text[:200]}"}
+        return
+
+    usage: dict[str, Any] = {}
+    try:
+        for raw in resp.iter_lines(decode_unicode=True):
+            if not raw:
+                continue
+            line = raw.strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                obj = json.loads(data)
+            except Exception:
+                continue
+            if obj.get("usage"):
+                usage = obj["usage"]
+            choices = obj.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+            if delta.get("reasoning_content"):
+                yield {"type": "thinking_delta", "text": delta["reasoning_content"]}
+            if delta.get("content"):
+                yield {"type": "content_delta", "text": delta["content"]}
+    except Exception as e:
+        yield {"type": "error", "error": f"Stream read failed: {e}"}
+        return
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+    yield {"type": "done", "usage": usage}

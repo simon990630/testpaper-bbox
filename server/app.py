@@ -34,6 +34,7 @@ if str(_ROOT) not in sys.path:
 
 from workflow import answer_with_crops, run_bbox_pipeline  # noqa: E402
 from workflow.crop import crop_boxes  # noqa: E402
+from workflow.glm_client import call_glm, call_glm_stream  # noqa: E402
 
 DATA_DIR = _ROOT / "server" / "_data"
 UPLOAD_DIR = DATA_DIR / "uploads"
@@ -149,8 +150,60 @@ async def ask_stream(session_id: str = Form(...), question: str = Form(...)) -> 
     )
 
 
+_DIRECT_PROMPT = (
+    "First, observe how many questions there are in total. "
+    "For each question, think carefully and analyze it thoroughly — "
+    "at minimum, carefully read the question's surrounding context and "
+    "work out the logic. Answering is not about speed; it is about "
+    "double-checking repeatedly, then thinking through each question carefully. "
+    "Take them one at a time, and do not get distracted."
+)
+
+QUESTION_THRESHOLD = 10  # exposed to the router model via the prompt
+
+_ROUTE_PROMPT = (
+    f"Look at this test paper image. Count the distinct questions (every "
+    f"numbered or bulleted question stem). Then decide the processing route:\n"
+    f"  - If there are {QUESTION_THRESHOLD} or fewer questions, output exactly: direct\n"
+    f"  - If there are more than {QUESTION_THRESHOLD} questions, output exactly: workflow\n"
+    f"Output ONLY the single word 'direct' or 'workflow'. No other text, no punctuation."
+)
+
+
+def _build_direct_prompt(user_q: str) -> str:
+    user_q = (user_q or "").strip()
+    if not user_q:
+        return _DIRECT_PROMPT
+    return (
+        f"{_DIRECT_PROMPT}\n\n"
+        f"User question: {user_q}\n"
+        "Reply in the same language as the user's question."
+    )
+
+
+def _route_decision(image_path: str) -> str | None:
+    """Quick glm-5v-turbo call (thinking OFF, low temperature) that directly
+    outputs the route. Returns 'direct', 'workflow', or None if the call
+    failed or the answer couldn't be parsed.
+    """
+    res = call_glm(
+        [image_path], _ROUTE_PROMPT,
+        thinking=False, temperature=0.2, max_tokens=512,
+    )
+    if not res.get("success"):
+        return None
+    text = (res.get("content") or "").strip().lower()
+    if "direct" in text:
+        return "direct"
+    if "workflow" in text:
+        return "workflow"
+    return None
+
+
 def _run_ask(session_id: str, question: str, emit) -> None:
-    """Core engine: crop first, then answer. Emits progress events via `emit`."""
+    """Core engine: quick count → route to direct (≤ threshold) or workflow
+    (> threshold). Emits progress events via `emit`.
+    """
     sess = _SESSIONS.get(session_id)
     if not sess:
         emit({"type": "error", "msg": "Session not found. Please upload an image first."})
@@ -160,6 +213,64 @@ def _run_ask(session_id: str, question: str, emit) -> None:
     def _log(msg: str) -> None:
         emit({"type": "log", "msg": msg})
 
+    # ---- Step 1: ask the model to pick the route (thinking OFF) ----
+    _log("Step 1 · Routing decision (glm-5v-turbo, thinking OFF)…")
+    route = _route_decision(image_path)
+    if route is None:
+        _log("⚠ Could not parse a route decision; defaulting to the workflow path.")
+        route = "workflow"
+    _log(f"Route: {route.upper()}.")
+
+    emit({"type": "meta", "route": route})
+
+    # ---- Step 2: run the chosen path ----
+    if route == "direct":
+        _run_direct_path(image_path, question, emit, _log, None)
+    else:
+        _run_workflow_path(image_path, session_id, question, emit, _log)
+
+    emit({"type": "done"})
+
+
+def _run_direct_path(image_path: str, question: str, emit, _log, count) -> None:
+    """Direct path: stream glm-5v-turbo on the full image with thinking ON.
+
+    Emits incremental thinking_delta / content_delta events as the model
+    produces them, then a final answer event carrying usage metadata.
+    """
+    _log("Step 2 · Direct call · glm-5v-turbo on the full image "
+         "(thinking ON, streaming)…")
+    prompt = _build_direct_prompt(question)
+    thinking_acc: list[str] = []
+    content_acc: list[str] = []
+    usage: dict = {}
+    for chunk in call_glm_stream([image_path], prompt, thinking=True):
+        ct = chunk.get("type")
+        if ct == "thinking_delta":
+            thinking_acc.append(chunk["text"])
+            emit({"type": "thinking_delta", "text": chunk["text"]})
+        elif ct == "content_delta":
+            content_acc.append(chunk["text"])
+            emit({"type": "content_delta", "text": chunk["text"]})
+        elif ct == "done":
+            usage = chunk.get("usage", {}) or {}
+        elif ct == "error":
+            emit({"type": "answer", "content": "".join(content_acc),
+                  "thinking": "".join(thinking_acc) or None,
+                  "error": chunk.get("error", "Unknown error")})
+            _log(f"Direct call failed: {chunk.get('error')}")
+            return
+    emit({
+        "type": "answer",
+        "content": "".join(content_acc),
+        "thinking": "".join(thinking_acc) or None,
+        "usage": usage,
+    })
+    _log("Done — direct answer streamed.")
+
+
+def _run_workflow_path(image_path: str, session_id: str, question: str, emit, _log) -> None:
+    """Workflow path: bbox pipeline → crop → parallel per-question answer."""
     # 1) crop first — run the bbox workflow.
     try:
         pipeline = run_bbox_pipeline(image_path, question, log=_log)
@@ -243,8 +354,6 @@ def _run_ask(session_id: str, question: str, emit) -> None:
     else:
         emit({"type": "answer", "answer": "", "thinking": None})
         _log("No questions were cropped successfully; cannot answer.")
-
-    emit({"type": "done"})
 
 
 def _run_ask_collect(session_id: str, question: str) -> dict:

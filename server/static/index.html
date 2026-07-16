@@ -181,7 +181,7 @@
   <h1>Testpaper Smart Crop Q&amp;A</h1>
   <span class="badge">glm-5v-turbo</span>
   <div class="spacer"></div>
-  <span class="hint">Upload a paper → ask → objective questions cropped first, then answered</span>
+  <span class="hint">Upload → ask → auto-routes: ≤10 questions = direct call · >10 = bbox workflow</span>
 </header>
 
 <div class="layout">
@@ -204,7 +204,7 @@
     <div class="messages" id="messages">
       <div class="empty" id="empty">
         <h2>Upload a test paper first</h2>
-        <p>Then ask like this — the engine crops the relevant questions first, then answers from the crops.</p>
+        <p>The engine first counts the questions on the page, then auto-routes: <b>≤10</b> goes straight to glm-5v-turbo (thinking ON), <b>&gt;10</b> uses the bbox workflow (crop → answer each).</p>
         <div class="chips">
           <span class="chip">Analyze questions 1, 4, 9</span>
           <span class="chip">What's the answer to question 3?</span>
@@ -293,7 +293,7 @@ function addBotMsg() {
   const el = document.createElement("div");
   el.className = "msg bot";
   el.innerHTML = `<div class="role">glm-5v-turbo engine</div>`
-    + `<div class="progress"><span class="spinner"></span> <span class="pmsg">Parsing question…</span></div>`
+    + `<div class="progress"><span class="spinner"></span> <span class="pmsg">Working…</span></div>`
     + `<div class="bubble" style="display:none"></div>`
     + `<div class="crops"></div>`;
   messages.appendChild(el);
@@ -313,10 +313,11 @@ async function ask() {
   addUserMsg(q);
   input.value = "";
   sendBtn.disabled = true;
+
   const bot = addBotMsg();
   const progress = bot.querySelector(".progress");
   const pmsg = bot.querySelector(".pmsg");
-  const collected = { targets: [], notes: [], log: [], thinking: null };
+  const collected = { targets: [], notes: [], log: [], thinking: null, route: null, question_count: null };
 
   const fd = new FormData();
   fd.append("session_id", sessionId);
@@ -358,6 +359,51 @@ async function ask() {
   }
 }
 
+function ensureThinkingBox(bot) {
+  // Lazily create the live thinking box in the crops area on first delta.
+  let box = bot.querySelector(".thinking-stream");
+  if (box) return box;
+  bot.querySelector(".progress")?.remove();
+  const cropsEl = bot.querySelector(".crops");
+  const toggle = document.createElement("div");
+  toggle.className = "meta-toggle";
+  toggle.textContent = "▾ Model thinking (live)";
+  box = document.createElement("div");
+  box.className = "meta-box show thinking-stream";
+  box.innerHTML = `<div class="line"></div>`;
+  toggle.onclick = () => {
+    box.classList.toggle("show");
+    toggle.textContent = box.classList.contains("show")
+      ? "▾ Model thinking" : "▸ Model thinking";
+  };
+  cropsEl.appendChild(toggle);
+  cropsEl.appendChild(box);
+  return box;
+}
+
+function appendUsageBox(bot, usage) {
+  if (!usage || !Object.keys(usage).length) return;
+  if (bot.querySelector(".usage-stream")) return;
+  const parts = [];
+  if (usage.prompt_tokens != null) parts.push(`prompt ${usage.prompt_tokens}`);
+  if (usage.completion_tokens != null) parts.push(`completion ${usage.completion_tokens}`);
+  if (usage.total_tokens != null) parts.push(`total ${usage.total_tokens}`);
+  if (!parts.length) return;
+  const cropsEl = bot.querySelector(".crops");
+  const toggle = document.createElement("div");
+  toggle.className = "meta-toggle";
+  toggle.textContent = "▸ Token usage";
+  const box = document.createElement("div");
+  box.className = "meta-box usage-stream";
+  box.innerHTML = `<div class="line">${escapeHtml(parts.join(" · "))}</div>`;
+  toggle.onclick = () => {
+    box.classList.toggle("show");
+    toggle.textContent = box.classList.contains("show") ? "▾ Token usage" : "▸ Token usage";
+  };
+  cropsEl.appendChild(toggle);
+  cropsEl.appendChild(box);
+}
+
 function handleEvent(evt, bot, pmsg, collected) {
   switch (evt.type) {
     case "log":
@@ -365,9 +411,37 @@ function handleEvent(evt, bot, pmsg, collected) {
       pmsg.textContent = evt.msg;
       break;
     case "meta":
-      collected.targets = evt.targets || [];
-      collected.notes = evt.notes || [];
+      // Merge — the router emits meta(route) early; the workflow path emits
+      // meta(targets,notes) later; the direct path emits meta(usage) at end.
+      if (evt.targets) collected.targets = evt.targets;
+      if (evt.notes) collected.notes = evt.notes;
+      if (evt.route) collected.route = evt.route;
+      if (evt.usage) appendUsageBox(bot, evt.usage);
+      if (evt.route) {
+        bot.querySelector(".role").textContent =
+          evt.route === "direct"
+            ? "glm-5v-turbo · direct (thinking · streaming)"
+            : "glm-5v-turbo engine · workflow";
+      }
       break;
+    case "thinking_delta": {
+      // Streamed reasoning — append to the live thinking box.
+      const box = ensureThinkingBox(bot);
+      box.querySelector(".line").textContent += evt.text;
+      bot.dataset.streamed = "1";
+      autoscroll();
+      break;
+    }
+    case "content_delta": {
+      // Streamed answer — append to the bubble.
+      bot.querySelector(".progress")?.remove();
+      const bubble = bot.querySelector(".bubble");
+      bubble.style.display = "block";
+      bubble.textContent += evt.text;
+      bot.dataset.streamed = "1";
+      autoscroll();
+      break;
+    }
     case "crops":
       renderCrops(bot, evt.crops || []);
       break;
@@ -377,14 +451,56 @@ function handleEvent(evt, bot, pmsg, collected) {
         const slot = bot.querySelector(`.qgroup[data-q="${evt.q}"] .qanswer`);
         if (slot) { renderAnswer(slot, evt); break; }
       }
-      // Fallback (no crops / no matching group): show in the bubble.
+      // Fallback: single-answer mode.
       bot.querySelector(".progress")?.remove();
       const bubble = bot.querySelector(".bubble");
       bubble.style.display = "block";
+      if (evt.error) {
+        bubble.textContent = (bubble.textContent.trim() ? bubble.textContent + "\n\n⚠ " : "⚠ ") + evt.error;
+        break;
+      }
+      // If we already streamed, just attach usage + guard empty content.
+      if (bot.dataset.streamed === "1") {
+        if (evt.usage) appendUsageBox(bot, evt.usage);
+        if (!bubble.textContent.trim()) {
+          bubble.textContent = "(The model returned no text answer.)";
+        }
+        break;
+      }
+      // Non-streamed render: set content + thinking + usage extras.
       const txt = (evt.content != null ? evt.content : evt.answer) || "";
       bubble.textContent = txt.trim()
         ? txt
         : "(The model returned no text answer — see the crops and log above.)";
+      const cropsEl = bot.querySelector(".crops");
+      const extras = [];
+      if (evt.thinking) extras.push({ label: "▾ Model thinking", body: evt.thinking, open: true });
+      if (evt.usage && Object.keys(evt.usage).length) {
+        const u = evt.usage; const parts = [];
+        if (u.prompt_tokens != null) parts.push(`prompt ${u.prompt_tokens}`);
+        if (u.completion_tokens != null) parts.push(`completion ${u.completion_tokens}`);
+        if (u.total_tokens != null) parts.push(`total ${u.total_tokens}`);
+        if (parts.length) extras.push({ label: "▸ Token usage", body: parts.join(" · "), open: false });
+      }
+      extras.forEach((e, i) => {
+        const id = "dm" + i + Math.random().toString(36).slice(2, 6);
+        const toggle = document.createElement("div");
+        toggle.className = "meta-toggle";
+        toggle.textContent = e.label;
+        const box = document.createElement("div");
+        box.className = "meta-box" + (e.open ? " show" : "");
+        box.id = id;
+        box.innerHTML = `<div class="line">${escapeHtml(e.body)}</div>`;
+        toggle.onclick = () => {
+          const el = document.getElementById(id);
+          el.classList.toggle("show");
+          toggle.textContent = el.classList.contains("show")
+            ? e.label.replace(/^[▸▾]/, "▾")
+            : e.label.replace(/^[▸▾]/, "▸");
+        };
+        cropsEl.appendChild(toggle);
+        cropsEl.appendChild(box);
+      });
       break;
     }
     case "done":
@@ -482,6 +598,10 @@ function renderMeta(bot, d) {
   const meta = document.createElement("div");
   meta.className = "meta";
   const lines = [];
+  // Route decision first (always present in the new flow).
+  if (d.route) {
+    lines.push(`Route: ${d.route.toUpperCase()}`);
+  }
   if (d.targets?.length) lines.push("Target questions: " + d.targets.join(", "));
   (d.notes || []).forEach(n => lines.push("Note: " + n));
   (d.log || []).forEach(l => lines.push(l));
