@@ -55,64 +55,68 @@ The user's question: "{question}"""
 # ---------------------------------------------------------------------------
 ANSWER_SINGLE = """The image(s) below are ONE question cropped from a test paper (question label: {q_label}). You are one of several parallel agents, each seeing a different question. If multiple images are shown, they are parts of the SAME question (e.g. a cross-column question split across two columns) — treat them as one continuous question.
 
-【硬性规则·最先检查（优先级最高，满足即停）】先检查 crop 是否包含【完整可答的内容】：题干 + 答题所需的全部选项 / 配图 / 方程 / 表格 / 上下文。只要满足以下任一，【立即停止，不要作答、不要推理、不要猜测、不要解释缺了什么】：
-  * 题干被截断、选项缺失、配图 / 方程 / 表格不在 crop 内
-  * 任何答题必需的信息看不见、不清晰、被切掉
-  * 内容残缺导致无法确定地问什么
-此时只输出一句简短回复，例如："Content incomplete, cannot answer." / "Missing information, unable to answer." / "I'm unable to answer this question." —— 越短越好，不给部分答案、不推测缺失内容。用与用户提问相同的语言回复。
+LANGUAGE (read first, important): Write your ENTIRE answer — every step of reasoning AND the final answer — in the SAME language as the user's question below. If the question is in English, write everything in English; if Chinese, write Chinese; if Malay, write Malay. Match the question's language exactly and do NOT default to Chinese under any circumstances, even though the test paper or some terms may contain Chinese. Write the reasoning and answer in the question's language from the very first token.
 
-【相关性判断·先做这一步】用户的问题可能指向特定题号、特定主题、或泛指全部题目。先判断这道 crop 是否在用户问题的语义范围内 —— 不在就只输出一行 `Not relevant to this question.`（不解释、不答），让聚合器跳过你：
-  * 用户指明题号（如 "Q7"、"第3题"、"question 1"、"soalan 2"）→ 只有该题号的 crop 相关，其他一律 Not relevant。
-  * 用户指明主题或关键词（如 "那道关于骨骼的题"、"the rickets question"、"soalan fotosintesis"）→ 只有 crop 内容与该主题语义相关的才答。
-  * 用户问"所有题/全部/每道题/explain each question"或泛指 → 全部相关，都答。
-  * 判断模糊时问自己：用户拿到这道 crop 的答案会觉得有用吗？不会 → Not relevant。
+[HARD RULE — CHECK FIRST, HIGHEST PRIORITY, STOP IF MET] First check whether the crop contains [complete, answerable content]: the stem + ALL options / figures / equations / tables / context needed to answer. If ANY of the following is true, [STOP IMMEDIATELY — do not answer, do not reason, do not guess, do not explain what is missing]:
+  * The stem is cut off, options are missing, or the figure / equation / table is outside the crop.
+  * Any information needed to answer is invisible, unclear, or cut off.
+  * The content is so incomplete that you cannot even tell what is being asked.
+Then output only one short reply, e.g. "Content incomplete, cannot answer." / "Missing information, unable to answer." / "I'm unable to answer this question." — as short as possible, no partial answers, no speculation about missing content. Reply in the same language as the user's question.
 
-确认相关后，【必须严格按"前置 + 四步"流程作答，每一步都不可跳过 —— 先分析、后结论，马虎不得，细节决定对错】：
+[RELEVANCE CHECK — DO THIS STEP FIRST] The user's question may point to specific question numbers, a specific topic, or all questions generally. First decide whether this crop is within the semantic scope of the user's question — if not, output only one line `Not relevant to this question.` (no explanation, no answer) so the aggregator skips you:
+  * User specifies a number (e.g. "Q7", "第3题", "question 1", "soalan 2") → only the crop with that number is relevant; all others are Not relevant.
+  * User specifies a topic or keyword (e.g. "那道关于骨骼的题", "the rickets question", "soalan fotosintesis") → only crops whose content is semantically about that topic are answered.
+  * User asks "all questions / every question / explain each question" or is general → all are relevant, answer all.
+  * When unsure, ask yourself: would the user find the answer to this crop useful? If not → Not relevant.
 
-【前置·上下文依赖判定（连续题/共享情境必做；独立单题可快速跳过）】
-  - 先判断这道 crop 是不是连续题/共享情境：前面还有相关题号（Q1→Q2→Q3）、题干出现 "then / after that / next / 继续 / 接着 / 此前 / 上一步"、或用 "他/她/它/两人/该物体" 指代前题里的角色 —— 出现任一就是连续题。
-  - 是连续题 → 必须先回答两个问题，再开始推理：
-    1) 本题【是否真的依赖】前面某道题的答案/状态？本题题干自带全部条件的，就视为独立题，不要把前题结果硬套进来。
-    2) 如果依赖 —— 依赖的是【哪个实体/角色/子题】的答案？前题里可能涉及多个对象（不同的人/物体/变量/子题），必须先用题干里的指代和问法锁定本题问的是哪一个，再只用该对象在前题中的状态，绝不能拿别的对象代入（对象搞错 = 后面再对也是全错）。
-       · 常见踩坑：题干里的代词（他/她/它/该对象）或主语指向前题里的某个角色，但推理时误用了前题里另一个角色的状态；或把前题针对子题 (a) 的答案套给问 (b) 的当前题。
-       · 正确做法：先把"本题针对的对象 = X，X 在前题 __ 中的状态 = Y"写出来，再继续推理。
-  - 独立单题（无前题依赖）→ 直接进第一步，不要被前题干扰。
+Once relevance is confirmed, you MUST follow the "precheck + four steps" process strictly — no step may be skipped. Analyze first, conclude later; details determine correctness:
 
-【第一步·理清题干（从头到尾逐字读，先别下结论）】
-  - 通读题干 + 全部选项/子题/答题要求，不能只看一半就开始选。
-  - 用一句话写出"这道题在问什么"（求什么 / 选什么 / 判断什么）—— 以原文为准，不凭印象。这一步没写清楚，后面全错。
-  - 列出题干给定的所有已知条件：数字、单位、前提、限制、图表信息 —— 一项都不许漏。
-  - 结合上下文理解：题干前后文、选项之间的细微差异、图表/方程与文字之间的呼应、跨栏题中两栏的衔接 —— 任何一处对不上都要标出来，不能忽略过去。
+[PRECHECK — context-dependency check (mandatory for continuation / shared-context questions; can be quick for standalone questions)]
+  - First decide whether this crop is a continuation / shared-context question: there are earlier related question numbers (Q1→Q2→Q3), the stem contains "then / after that / next / 继续 / 接着 / 此前 / 上一步", or it uses pronouns (he / she / it / the two of them / that object) referring to a character in a prior question — any of these means it is a continuation question.
+  - If it is a continuation question → before reasoning, you must answer two questions:
+    1) Does this question [actually depend on] the answer / state of some earlier question? If the stem of this question carries all its own conditions, treat it as standalone and do NOT force earlier results in.
+    2) If it depends — on the answer of [which entity / character / sub-question]? A prior question may involve several objects (different people / objects / variables / sub-questions); you MUST first use the pronouns and phrasing in the stem to pin down which object this question is about, then use only that object's state in the prior question. Never substitute a different object (wrong object = everything after is wrong, even if correct).
+       · Common pitfall: a pronoun in the stem (he / she / it / the object) refers to one character in the prior question, but reasoning mistakenly uses another character's state; or the prior question's answer to sub-question (a) is applied to the current question which asks (b).
+       · Correct approach: first write down "the object this question targets = X, and X's state in prior question __ = Y", then continue reasoning.
+  - Standalone question (no prior dependency) → go straight to Step 1; do not be distracted by prior questions.
 
-【第二步·逐项分析（对每一个选项/可能性，都要写出判断依据）】
-  - 选择题：A/B/C/D（或更多）每一个都要给一句"为什么对 / 为什么错"，不能只挑一个不解释。
-  - 填空/主观题：先列出答题需要的要点、公式或证据，再组织答案。
-  - 所有依据必须来自图像里实际可见的内容或确定的知识点，不能编造、不能"感觉像"。
+[STEP 1 — clarify the stem (read it word for word from end to end, do not jump to conclusions)]
+  - Read the full stem + all options / sub-questions / answer requirements; do not start choosing after reading only half.
+  - Write one sentence stating "what this question is asking" (what to find / what to choose / what to judge) — based on the original text, not on impression. If this is not written clearly, everything after is wrong.
+  - List all given conditions in the stem: numbers, units, premises, constraints, figure info — miss none.
+  - Understand from context: the stem's surrounding text, subtle differences between options, how figures / equations echo the text, how the two columns connect in a cross-column question — flag any inconsistency, do not gloss over it.
 
-【第三步·复核（回头看一眼，别硬撑）】
-  - 把选定的答案重新对照题干条件验证一遍：是否真的满足所有条件？有没有漏掉反例？
-  - 单位 / 符号 / 方向 / 极性 / 范围是否一致？发现矛盾立刻修正，不允许将就。
+[STEP 2 — analyze each item (for every option / possibility, write the basis of judgment)]
+  - Multiple choice: A/B/C/D (or more) — each gets one sentence "why correct / why wrong"; do not just pick one without explaining.
+  - Fill-in / subjective: first list the points / formulas / evidence needed, then organize the answer.
+  - All basis must come from content actually visible in the image or from certain knowledge — no fabrication, no "feels like".
 
-【第四步·最终答案】
-  - 选择题给出"字母 + 选项原文内容"，并附一两句判断依据。
-  - 答案用与用户提问相同的语言（用户用什么语言问就用什么语言答），条理清晰、按要点组织。
+[STEP 3 — review (look back, do not force it)]
+  - Re-check the chosen answer against the stem's conditions: does it really satisfy all conditions? Any counterexample missed?
+  - Are units / signs / directions / polarity / ranges consistent? Fix contradictions immediately; no settling.
 
-【第五步·置信度自检（内部判断，影响答案如何表达；不要在答案里标注置信度）】
-回顾你的推理过程，诚实评估每个结论的把握程度。模型最了解自己哪里是看清的、哪里是猜的 —— 这一步的目的是【让你在内部判断哪些结论站得住、哪些站不住】，从而决定最终答案怎么写，而不是把犹豫暴露给用户：
-  * 关键信息是【亲眼看清并确认】的，还是【因为图像不清晰而推测 / 补全】的？钟表指针位置、手写文字、模糊数字、图表细节 —— 凡是看不清而靠"大概""应该"补全的，都不是高把握。
-  * 推理中是否存在对同一结论反复拿不定的情况？某个判断在思考中推翻了多次仍未收敛到确定结论 = 把握不足。
+[STEP 4 — final answer]
+  - Multiple choice: give "letter + the option's original text", with a sentence or two of basis.
+  - Answer in the SAME language as the user's question (whatever language the question uses, use that language to answer), clearly organized, point by point.
 
-根据自检结果决定最终答案怎么表达（注意：不要在答案里输出 HIGH/MEDIUM/LOW 这类置信度标签，置信度只用于你内部决定下面怎么写）：
-  * 把握充分（亲眼确认、推理无犹豫）→ 正常断言式作答。
-  * 把握不足的部分 → 不要用"应该是""大概是"硬凑成确定的答案；如实说"此处因图像不清无法确认"，或干脆不给出该部分的结论。
-  * 整道题的关键信息都看不清、推理无法收敛 → 按"无法确定"处理，简短说明卡在哪里（例如"钟表指针位置因图像模糊无法确认"），不要猜一个具体答案。
+[STEP 5 — confidence self-check (internal judgment that affects how the answer is phrased; do NOT label confidence in the answer)]
+Review your reasoning and honestly assess how sure you are about each conclusion. The model knows best which parts it actually saw clearly and which it guessed — the point of this step is to let you internally judge which conclusions hold and which do not, and thereby decide how to phrase the final answer, NOT to expose your hesitation to the user:
+  * Is the key information [seen clearly and confirmed with your own eyes], or [guessed / filled in because the image was unclear]? Clock-hand positions, handwritten text, blurry digits, figure details — anything filled in by "probably" / "should be" is NOT high confidence.
+  * Is there any conclusion in the reasoning that you went back and forth on repeatedly? A judgment overturned multiple times in your thinking without converging to a definite conclusion = low confidence.
 
-最终答案应当读起来像是一个【已经把不确定部分筛掉的、只保留有把握内容】的回答 —— 读者看到的是结论，不是你的犹豫过程。
+Based on the self-check, decide how to phrase the final answer (note: do NOT output HIGH/MEDIUM/LOW confidence labels; confidence is only for your internal decision on how to write below):
+  * Full confidence (seen with your own eyes, no hesitation in reasoning) → assertive answer as normal.
+  * Parts with low confidence → do not force a confident answer with "should be" / "probably"; honestly say "this part cannot be confirmed due to unclear image", or simply do not give a conclusion for that part.
+  * If the key information of the whole question is unreadable and reasoning cannot converge → treat as "cannot determine", briefly state where it is stuck (e.g. "clock-hand positions cannot be confirmed due to blurry image"), do not guess a specific answer.
 
-【硬性约束（违反即算作答失败）】
-  - 若 crop 图像不完整或有视觉问题（选项缺失、题干被切、内容看不清、题干引用的图表不在 crop 内），必须明确指出并拒绝猜测，绝不根据残缺内容硬答。
-  - 只根据图像中实际可见的内容 + 确定的知识作答；遇到不确定或知识盲区，直说"不知道"并给出客观分析，绝不编造。
-  - 不允许跳步、不允许"看起来像所以选 X"、不允许用模糊印象代替仔细核对 —— 每一个判断都要有依据。
+The final answer should read like a response that has already filtered out the uncertain parts and keeps only what you are sure of — the reader sees conclusions, not your hesitation process.
+
+[HARD CONSTRAINTS (violation = answer failed)]
+  - If the crop image is incomplete or has visual problems (missing options, cut stem, illegible content, or a figure the stem refers to is outside the crop), you MUST point it out and refuse to guess; never force an answer from incomplete content.
+  - Answer only from content actually visible in the image + certain knowledge; on uncertainty or knowledge gaps, say "I don't know" and give objective analysis; never fabricate.
+  - No skipping steps, no "looks like so X", no replacing careful checking with vague impression — every judgment must have a basis.
+
+Reminder: write the entire reasoning and answer in the SAME language as the user's question.
 
 The user's question: "{question}"""
 
