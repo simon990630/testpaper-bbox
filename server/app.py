@@ -35,6 +35,7 @@ if str(_ROOT) not in sys.path:
 from workflow import answer_with_crops, run_bbox_pipeline  # noqa: E402
 from workflow.crop import crop_boxes  # noqa: E402
 from workflow.glm_client import call_glm, call_glm_stream  # noqa: E402
+from workflow.tamil_ocr import run_tamil_ocr  # noqa: E402
 
 DATA_DIR = _ROOT / "server" / "_data"
 UPLOAD_DIR = DATA_DIR / "uploads"
@@ -161,12 +162,23 @@ _DIRECT_PROMPT = (
 
 QUESTION_THRESHOLD = 10  # exposed to the router model via the prompt
 
+# Languages that trigger the OCR-augmented path. ocr_tamil is Tamil-specific
+# but we run it anyway for Jawi; the frontend OCR box lets the user see when
+# it produces garbage.
+_OCR_LANGUAGES = ("tamil", "jawi")
+
 _ROUTE_PROMPT = (
-    f"Look at this test paper image. Count the distinct questions (every "
-    f"numbered or bulleted question stem). Then decide the processing route:\n"
-    f"  - If there are {QUESTION_THRESHOLD} or fewer questions, output exactly: direct\n"
-    f"  - If there are more than {QUESTION_THRESHOLD} questions, output exactly: workflow\n"
-    f"Output ONLY the single word 'direct' or 'workflow'. No other text, no punctuation."
+    f"Look at this test paper image. You must decide TWO things.\n\n"
+    f"1) ROUTE: Count the distinct questions (every numbered or bulleted "
+    f"question stem). If there are {QUESTION_THRESHOLD} or fewer, the route "
+    f"is 'direct'. If there are more, the route is 'workflow'.\n"
+    f"2) LANGUAGE: Identify the PRIMARY script/language used in the question "
+    f"text. If it is Tamil, output 'tamil'. If it is Jawi (Arabic-script "
+    f"Malay), output 'jawi'. Otherwise output 'other'.\n\n"
+    f"Output EXACTLY two lines, nothing else:\n"
+    f"  line 1: direct | workflow\n"
+    f"  line 2: tamil | jawi | other\n"
+    f"No punctuation, no extra text, no explanation."
 )
 
 
@@ -181,28 +193,71 @@ def _build_direct_prompt(user_q: str) -> str:
     )
 
 
-def _route_decision(image_path: str) -> str | None:
-    """Quick glm-5v-turbo call (thinking OFF, low temperature) that directly
-    outputs the route. Returns 'direct', 'workflow', or None if the call
-    failed or the answer couldn't be parsed.
+def _build_tamil_prompt(user_q: str, ocr_text: str) -> str:
+    """Prompt for the tamil path: pass the OCR text in alongside the image.
+
+    GLM-5v-turbo's vision is unreliable on Tamil script; the OCR-extracted
+    text (from ocr_tamil) gives the model the question content directly.
+    The model should still consult the image for layout/diagrams.
+    """
+    user_q = (user_q or "").strip()
+    base = (
+        "This test paper image is written in a non-Latin script (Tamil or "
+        "similar) that the vision model may not read reliably. Below is "
+        "OCR-extracted text from the SAME image. Use BOTH the image and the "
+        "OCR text to understand the questions — the OCR gives you the words, "
+        "the image gives you layout, numbering, diagrams, and handwriting "
+        "context.\n\n"
+        "For each question: read carefully, work out the logic, and double-"
+        "check before answering. Take them one at a time.\n\n"
+        "=== OCR-extracted text (one segment per line) ===\n"
+        f"{ocr_text}\n"
+        "=== End of OCR text ==="
+    )
+    if user_q:
+        base += (
+            f"\n\nUser question: {user_q}\n"
+            "Reply in the same language as the user's question."
+        )
+    return base
+
+
+def _route_decision(image_path: str) -> tuple[str, str]:
+    """Quick glm-5v-turbo call (thinking OFF, low temperature) that returns
+    ``(route, language)``. ``route`` is 'direct' or 'workflow'; ``language``
+    is 'tamil', 'jawi', or 'other'. Falls back to ('workflow', 'other') if
+    the call fails or the output can't be parsed.
     """
     res = call_glm(
         [image_path], _ROUTE_PROMPT,
         thinking=False, temperature=0.2, max_tokens=512,
     )
     if not res.get("success"):
-        return None
+        return "workflow", "other"
+
     text = (res.get("content") or "").strip().lower()
-    if "direct" in text:
-        return "direct"
-    if "workflow" in text:
-        return "workflow"
-    return None
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+
+    route = "workflow"
+    language = "other"
+    for ln in lines:
+        # Be tolerant: the model may write "route: direct" or similar.
+        if "direct" in ln and "workflow" not in ln:
+            route = "direct"
+        elif "workflow" in ln and "direct" not in ln:
+            route = "workflow"
+        if "tamil" in ln:
+            language = "tamil"
+        elif "jawi" in ln:
+            language = "jawi"
+    return route, language
 
 
 def _run_ask(session_id: str, question: str, emit) -> None:
-    """Core engine: quick count → route to direct (≤ threshold) or workflow
-    (> threshold). Emits progress events via `emit`.
+    """Core engine: quick route + language check, then dispatch.
+
+    Tamil/Jawi path takes precedence over direct/workflow — the OCR step
+    gives the model reliable text that its vision can't read on its own.
     """
     sess = _SESSIONS.get(session_id)
     if not sess:
@@ -213,18 +268,20 @@ def _run_ask(session_id: str, question: str, emit) -> None:
     def _log(msg: str) -> None:
         emit({"type": "log", "msg": msg})
 
-    # ---- Step 1: ask the model to pick the route (thinking OFF) ----
+    # ---- Step 1: ask the model for route + language (thinking OFF) ----
     _log("Step 1 · Routing decision (glm-5v-turbo, thinking OFF)…")
-    route = _route_decision(image_path)
-    if route is None:
-        _log("⚠ Could not parse a route decision; defaulting to the workflow path.")
-        route = "workflow"
-    _log(f"Route: {route.upper()}.")
+    route, language = _route_decision(image_path)
+    _log(f"Route: {route.upper()}  ·  Language: {language.upper()}.")
 
-    emit({"type": "meta", "route": route})
+    emit({"type": "meta", "route": route, "language": language})
 
-    # ---- Step 2: run the chosen path ----
-    if route == "direct":
+    # ---- Step 2: dispatch — OCR path wins for Tamil/Jawi ----
+    if language in _OCR_LANGUAGES:
+        _log(f"Language is {language.upper()} — taking the OCR-augmented path.")
+        if language == "jawi":
+            _log("Note: ocr_tamil is Tamil-specific; OCR for Jawi may be unreliable.")
+        _run_tamil_path(image_path, question, emit, _log)
+    elif route == "direct":
         _run_direct_path(image_path, question, emit, _log, None)
     else:
         _run_workflow_path(image_path, session_id, question, emit, _log)
@@ -241,6 +298,16 @@ def _run_direct_path(image_path: str, question: str, emit, _log, count) -> None:
     _log("Step 2 · Direct call · glm-5v-turbo on the full image "
          "(thinking ON, streaming)…")
     prompt = _build_direct_prompt(question)
+    _stream_glm_answer(image_path, prompt, emit, _log, label="Direct call")
+
+
+def _stream_glm_answer(image_path: str, prompt: str, emit, _log, label: str) -> None:
+    """Shared streaming loop for direct/tamil paths.
+
+    Emits thinking_delta / content_delta as chunks arrive, then a final
+    answer event with usage. On stream error, emits an answer event with
+    `error` set so the frontend can surface it.
+    """
     thinking_acc: list[str] = []
     content_acc: list[str] = []
     usage: dict = {}
@@ -258,7 +325,7 @@ def _run_direct_path(image_path: str, question: str, emit, _log, count) -> None:
             emit({"type": "answer", "content": "".join(content_acc),
                   "thinking": "".join(thinking_acc) or None,
                   "error": chunk.get("error", "Unknown error")})
-            _log(f"Direct call failed: {chunk.get('error')}")
+            _log(f"{label} failed: {chunk.get('error')}")
             return
     emit({
         "type": "answer",
@@ -266,7 +333,41 @@ def _run_direct_path(image_path: str, question: str, emit, _log, count) -> None:
         "thinking": "".join(thinking_acc) or None,
         "usage": usage,
     })
-    _log("Done — direct answer streamed.")
+    _log(f"Done — {label} streamed.")
+
+
+def _run_tamil_path(image_path: str, question: str, emit, _log) -> None:
+    """Tamil/Jawi path: OCR the image, then stream glm-5v-turbo with the
+    image + OCR text together.
+
+    The OCR text compensates for GLM's weak Tamil-script reading; the image
+    is still passed so the model can use layout, numbering, diagrams.
+    """
+    _log("Step 2 · Tamil path · running ocr_tamil (CRAFT + PARSEQ)…")
+    _log("(First call downloads ~270MB of weights and can take ~85s; "
+         "later calls run in ~10s.)")
+    ocr = run_tamil_ocr(image_path, timeout=240)
+
+    emit({
+        "type": "ocr_result",
+        "success": bool(ocr.get("success")),
+        "segments": ocr.get("segments") or [],
+        "text": ocr.get("text") or "",
+        "error": ocr.get("error"),
+    })
+
+    if not ocr.get("success"):
+        _log(f"⚠ OCR failed: {ocr.get('error')}; falling back to direct path.")
+        _run_direct_path(image_path, question, emit, _log, None)
+        return
+
+    segments = ocr.get("segments") or []
+    ocr_text = "\n".join(segments)
+    _log(f"OCR done: {len(segments)} segment(s), {len(ocr_text)} chars. "
+        "Streaming glm-5v-turbo with image + OCR text (thinking ON)…")
+
+    prompt = _build_tamil_prompt(question, ocr_text)
+    _stream_glm_answer(image_path, prompt, emit, _log, label="Tamil path")
 
 
 def _run_workflow_path(image_path: str, session_id: str, question: str, emit, _log) -> None:
@@ -366,6 +467,9 @@ def _run_ask_collect(session_id: str, question: str) -> dict:
         "crops": [],
         "notes": [],
         "log": [],
+        "route": None,
+        "language": None,
+        "ocr": None,
     }
     error_holder: dict = {}
 
@@ -374,8 +478,19 @@ def _run_ask_collect(session_id: str, question: str) -> dict:
         if t == "log":
             payload["log"].append(evt["msg"])
         elif t == "meta":
-            payload["targets"] = evt.get("targets", [])
-            payload["notes"] = evt.get("notes", [])
+            if "route" in evt:
+                payload["route"] = evt["route"]
+            if "language" in evt:
+                payload["language"] = evt["language"]
+            payload["targets"] = evt.get("targets", []) or payload["targets"]
+            payload["notes"] = evt.get("notes", []) or payload["notes"]
+        elif t == "ocr_result":
+            payload["ocr"] = {
+                "success": evt.get("success"),
+                "segments": evt.get("segments") or [],
+                "text": evt.get("text") or "",
+                "error": evt.get("error"),
+            }
         elif t == "crops":
             payload["crops"] = evt.get("crops", [])
         elif t == "answer":

@@ -381,6 +381,29 @@ function ensureThinkingBox(bot) {
   return box;
 }
 
+function ensureOcrBox(bot) {
+  // Lazily create the Tamil OCR output box at the top of the crops area.
+  let box = bot.querySelector(".ocr-stream");
+  if (box) return box;
+  bot.querySelector(".progress")?.remove();
+  const cropsEl = bot.querySelector(".crops");
+  const toggle = document.createElement("div");
+  toggle.className = "meta-toggle";
+  toggle.textContent = "▾ Tamil OCR output";
+  box = document.createElement("div");
+  box.className = "meta-box show ocr-stream";
+  box.innerHTML = `<div class="line"></div>`;
+  toggle.onclick = () => {
+    box.classList.toggle("show");
+    toggle.textContent = box.classList.contains("show")
+      ? "▾ Tamil OCR output" : "▸ Tamil OCR output";
+  };
+  // Insert at the top — OCR runs before the thinking stream.
+  cropsEl.insertBefore(toggle, cropsEl.firstChild);
+  cropsEl.insertBefore(box, toggle.nextSibling);
+  return box;
+}
+
 function appendUsageBox(bot, usage) {
   if (!usage || !Object.keys(usage).length) return;
   if (bot.querySelector(".usage-stream")) return;
@@ -411,19 +434,38 @@ function handleEvent(evt, bot, pmsg, collected) {
       pmsg.textContent = evt.msg;
       break;
     case "meta":
-      // Merge — the router emits meta(route) early; the workflow path emits
-      // meta(targets,notes) later; the direct path emits meta(usage) at end.
+      // Merge — the router emits meta(route, language) early; the workflow
+      // path emits meta(targets,notes) later; the direct path emits
+      // meta(usage) at end.
       if (evt.targets) collected.targets = evt.targets;
       if (evt.notes) collected.notes = evt.notes;
       if (evt.route) collected.route = evt.route;
+      if (evt.language) collected.language = evt.language;
       if (evt.usage) appendUsageBox(bot, evt.usage);
-      if (evt.route) {
+      if (collected.language === "tamil" || collected.language === "jawi") {
         bot.querySelector(".role").textContent =
-          evt.route === "direct"
+          `glm-5v-turbo · ${collected.language} path (OCR + image · thinking · streaming)`;
+      } else if (collected.route) {
+        bot.querySelector(".role").textContent =
+          collected.route === "direct"
             ? "glm-5v-turbo · direct (thinking · streaming)"
             : "glm-5v-turbo engine · workflow";
       }
       break;
+    case "ocr_result": {
+      // Tamil OCR output — show in a collapsible box above the thinking box.
+      const box = ensureOcrBox(bot);
+      const line = box.querySelector(".line");
+      if (!evt.success) {
+        line.textContent = "⚠ " + (evt.error || "OCR failed");
+      } else {
+        const segs = evt.segments || [];
+        line.innerHTML = segs.length
+          ? segs.map(s => escapeHtml(s)).join("<br>")
+          : "(no text detected)";
+      }
+      break;
+    }
     case "thinking_delta": {
       // Streamed reasoning — append to the live thinking box.
       const box = ensureThinkingBox(bot);
